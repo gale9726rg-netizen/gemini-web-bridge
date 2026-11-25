@@ -61,6 +61,8 @@ class JobIn(BaseModel):
 class ImageIn(BaseModel):
     data_url: Optional[str] = None
     url: Optional[str] = None
+    # 插件让 Chrome 把官方下载落到本机后传来的绝对路径；服务读完即删
+    local_path: Optional[str] = None
 
 
 class CompleteIn(BaseModel):
@@ -104,6 +106,34 @@ def sniff_ext(data: bytes) -> str:
     return "png"
 
 
+def image_size(data: bytes) -> str:
+    """只读文件头取宽高（png/jpg/webp），用于日志核对是否拿到了完整尺寸。"""
+    import struct
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            w, h = struct.unpack(">II", data[16:24]); return f"{w}×{h}"
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            kind = data[12:16]
+            if kind == b"VP8X":
+                return f"{int.from_bytes(data[24:27], 'little') + 1}×{int.from_bytes(data[27:30], 'little') + 1}"
+            if kind == b"VP8 ":
+                w, h = struct.unpack("<HH", data[26:30]); return f"{w & 0x3FFF}×{h & 0x3FFF}"
+            if kind == b"VP8L":
+                b = int.from_bytes(data[21:25], "little"); return f"{(b & 0x3FFF) + 1}×{((b >> 14) & 0x3FFF) + 1}"
+        if data[:3] == b"\xff\xd8\xff":
+            i = 2
+            while i < len(data) - 9:
+                if data[i] != 0xFF:
+                    i += 1; continue
+                marker = data[i + 1]
+                if marker in (0xC0, 0xC1, 0xC2):
+                    h, w = struct.unpack(">HH", data[i + 5:i + 9]); return f"{w}×{h}"
+                i += 2 + struct.unpack(">H", data[i + 2:i + 4])[0]
+    except Exception:  # noqa: BLE001
+        pass
+    return "?"
+
+
 _SAFE_NAME = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff._ -]+")
 
 
@@ -136,6 +166,16 @@ def _decode_image(item: ImageIn) -> bytes:
             raise HTTPException(400, f"图片 Base64 无法解析: {exc}") from exc
         if len(data) >= 1000:
             return data
+    if item.local_path:
+        path = Path(item.local_path)
+        if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+            data = path.read_bytes()
+            if len(data) >= 1000:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                return data
     if item.url and item.url.startswith("https://"):
         request = Request(item.url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gemini.google.com/"})
         try:
@@ -145,7 +185,7 @@ def _decode_image(item: ImageIn) -> bytes:
             raise HTTPException(400, f"图片 URL 抓取失败: {exc}") from exc
         if len(data) >= 1000:
             return data
-    raise HTTPException(400, "未收到有效图片（data_url 或 https url）")
+    raise HTTPException(400, "未收到有效图片（data_url / local_path / https url）")
 
 
 def _selectors_rev() -> str:
@@ -314,8 +354,10 @@ def runner_complete(payload: CompleteIn) -> dict:
     out_dir = store.output_dir_for(job)
     base = job.output_name or job.id
     paths: List[str] = []
+    sizes: List[str] = []
     for index, item in enumerate(payload.images):
         data = _decode_image(item)
+        sizes.append(f"{image_size(data)}，{len(data) // 1024} KB")
         name = base if index == 0 else f"{base}_{index + 1}"
         final = out_dir / f"{name}.{sniff_ext(data)}"
         final.write_bytes(data)
@@ -323,7 +365,7 @@ def runner_complete(payload: CompleteIn) -> dict:
 
     job.status, job.result_paths, job.finished_at = DONE, paths, time.time()
     store.save(job)
-    return {"success": True, "job_id": job.id, "result_paths": paths, **_status()}
+    return {"success": True, "job_id": job.id, "result_paths": paths, "result_sizes": sizes, **_status()}
 
 
 @app.post("/api/runner/fail")

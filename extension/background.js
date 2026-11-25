@@ -8,19 +8,66 @@ async function toDataUrl(response) {
   return { dataUrl: `data:${type};base64,${btoa(binary)}`, size: bytes.length, type };
 }
 
-// 兜底取图：插件点 Gemini 自带的「下载」按钮时，截住这次下载，拿到地址后取消，不往下载文件夹里落文件。
+// 官方下载取图：插件点 Gemini 自带的「下载完整尺寸」按钮时截住这次下载。
+// 1) 地址是 data: → 取消下载，地址交回页面自己读；blob: 地址会被 Gemini 立刻作废，走 3)；
+// 2) https 地址 → 后台带 cookie 直接抓，成功就取消下载；
+// 3) 抓不到（跨域/跳转等）→ 让 Chrome 把文件下完，把本机路径交给本地服务读取（读完即删）。
 let pendingCapture = null;
-chrome.downloads.onCreated.addListener((item) => {
+const describeUrl = (u) => { try { const x = new URL(u); return x.protocol === "https:" ? x.host : x.protocol; } catch (_) { return String(u).slice(0, 30); } };
+
+function dropDownload(id) {
+  chrome.downloads.cancel(id, () => {
+    void chrome.runtime.lastError;
+    chrome.downloads.erase({ id }, () => void chrome.runtime.lastError);
+  });
+}
+
+function waitDownloadDone(id, timeoutMs) {
+  return new Promise((resolve) => {
+    const finish = (v) => { chrome.downloads.onChanged.removeListener(onChanged); clearTimeout(timer); resolve(v); };
+    const onChanged = (d) => {
+      if (d.id !== id || !d.state) return;
+      if (d.state.current === "complete") {
+        chrome.downloads.search({ id }, (items) => finish(items && items[0] ? { ok: true, path: items[0].filename, mime: items[0].mime } : { ok: false, error: "下载完成但查不到文件" }));
+      } else if (d.state.current === "interrupted") finish({ ok: false, error: `下载中断：${(d.error && d.error.current) || ""}` });
+    };
+    const timer = setTimeout(() => finish({ ok: false, error: "下载超时" }), timeoutMs);
+    chrome.downloads.onChanged.addListener(onChanged);
+    chrome.downloads.search({ id }, (items) => { // 可能已经下完
+      const it = items && items[0];
+      if (it && it.state === "complete") finish({ ok: true, path: it.filename, mime: it.mime });
+    });
+  });
+}
+
+chrome.downloads.onCreated.addListener(async (item) => {
   if (!pendingCapture) return;
   const { resolve, timer } = pendingCapture;
   pendingCapture = null;
   clearTimeout(timer);
   const url = item.finalUrl || item.url;
-  chrome.downloads.cancel(item.id, () => {
-    void chrome.runtime.lastError;
-    chrome.downloads.erase({ id: item.id }, () => void chrome.runtime.lastError);
-  });
-  resolve({ success: true, url, mime: item.mime || "", filename: item.filename || "" });
+  const host = describeUrl(url);
+  if (url.startsWith("data:")) {
+    dropDownload(item.id);
+    return resolve({ success: true, url, host });
+  }
+  // blob: 地址 Gemini 点完就会作废，页面里再读会 Failed to fetch，所以直接让 Chrome 下完
+  let fetchError = url.startsWith("blob:") ? "blob 地址只能落盘" : "";
+  if (!fetchError) try {
+    const response = await fetch(url, { credentials: "include", referrer: "https://gemini.google.com/" });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const type = response.headers.get("content-type") || "";
+    if (!type.startsWith("image/")) throw new Error(`不是图片: ${type}`);
+    const res = await toDataUrl(response);
+    dropDownload(item.id);
+    return resolve({ success: true, host, via: "fetch", ...res });
+  } catch (e) { fetchError = String(e && e.message || e); }
+  const done = await waitDownloadDone(item.id, 90000);
+  if (done.ok) {
+    chrome.downloads.erase({ id: item.id }, () => void chrome.runtime.lastError);  // 只清下载记录，文件留给本地服务读
+    return resolve({ success: true, host, via: "file", local_path: done.path, fetchError });
+  }
+  resolve({ success: false, host, error: `后台抓取失败（${fetchError}），落盘也失败（${done.error}）` });
 });
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {

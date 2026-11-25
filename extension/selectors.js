@@ -34,9 +34,11 @@ window.GWB_SELECTORS = {
     "a[aria-label*='新对话']"
   ],
   newChatText: /^(new chat|发起新对话|新对话|新聊天)$/i,
+  // 只在空白的新对话页出现（先「发起新对话」再点它）；要点里面的 button，不是外层 div 容器
   tempChat: [
+    "[data-test-id='temp-chat-button-container'] button",
     "[data-test-id='temp-chat-button']",
-    "[data-test-id*='temp-chat']",
+    "[data-test-id*='temp-chat'] button",
     "top-bar-actions button[aria-label*='临时']",
     "top-bar-actions button[aria-label*='Temporary']",
     "button[aria-label*='Temporary chat']",

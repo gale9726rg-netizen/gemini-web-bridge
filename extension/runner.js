@@ -183,36 +183,59 @@
   }
 
   // ------------------------------------------------------------ 第 1 步：新的（临时）对话
-  function tempActive() {
-    const btn = q(S.tempChat) || byText(S.tempChatText);
-    if (btn && (btn.getAttribute("aria-pressed") === "true" || /active|selected|checked/.test(btn.className))) return true;
-    return S.tempActiveText.test(document.body.innerText.slice(0, 20000));
+  // 顺序：先到空白的新对话页（点「发起新对话」，不行就整页跳到 /app）→ 等「临时对话」按钮出现 → 点它。
+  // 点临时对话可能整页刷新：点之前在 sessionStorage 记 phase=temp_clicked，刷新后直接续做，不再点第二次（否则会切回普通对话）。
+  const GEMINI_HOME = "https://gemini.google.com/app";
+  const isBlankChat = () => !responses().length && !/\/app\/[0-9a-z_-]{6,}/i.test(location.pathname);
+  const tempButton = () => q(S.tempChat, document, outsideChat) || byText(S.tempChatText);
+
+  function tempState() {
+    const btn = tempButton();
+    const holder = btn && btn.closest("[data-test-id*='temp-chat']");
+    const els = [btn, holder].filter(Boolean);
+    const on = els.some((el) =>
+      el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-checked") === "true" ||
+      /(^|\s)(active|selected|checked|is-on|toggled)(\s|$)/i.test(typeof el.className === "string" ? el.className : "") ||
+      /关闭临时|退出临时|结束临时|turn off temporary|exit temporary|leave temporary/i.test(`${el.getAttribute("aria-label") || ""} ${el.getAttribute("mattooltip") || ""}`));
+    const active = on || /temp/i.test(location.search + location.hash) || S.tempActiveText.test(document.body.innerText.slice(0, 20000));
+    return { active, detail: `按钮 ${btn ? describe(btn) : "无"}${holder && holder !== btn ? ` 容器 ${describe(holder)}` : ""}，地址 ${location.pathname}${location.search}` };
+  }
+  const tempActive = () => tempState().active;
+
+  async function reloadToHome(job, tries, why) {
+    log(`${why}，整页打开新对话页（第 ${tries} 次）`);
+    setPending({ job_id: job.job_id, label: job.label, phase: "opening", tries });
+    await flushLogs();
+    location.assign(GEMINI_HOME);
+    await new Promise(() => {});   // 页面即将刷新，刷新后由 loop 续做
   }
 
-  async function openFreshChat(temporary) {
-    if (responses().length) {
+  async function openFreshChat(job, tries) {
+    if (!isBlankChat()) {
       const btn = q(S.newChat) || byText(S.newChatText);
-      if (btn) { log("点击「新对话」"); await flushLogs(); realClick(btn); await sleep(1500); }
-      else log("⚠ 没找到「新对话」按钮，继续在当前对话中执行");
+      if (btn) { log("点击「发起新对话」"); await flushLogs(); realClick(btn); await waitFor(isBlankChat, 6000, 300); }
+      if (!isBlankChat()) {
+        if (tries < 3) return reloadToHome(job, tries + 1, btn ? "点了新对话但页面没变空白" : "没找到「发起新对话」按钮");
+        log("⚠ 打不开新对话，继续在当前对话中执行");
+      }
     }
-    if (!temporary) return;
-    if (tempActive() && !responses().length) { log("已在临时对话中"); return; }
-    // 临时对话按钮只在空白新对话页出现，且比输入框晚渲染，最多等 8 秒
-    const findTemp = () => q(S.tempChat, document, outsideChat) || byText(S.tempChatText);
-    const tbtn = await waitFor(findTemp, 8000, 300);
-    if (tbtn) {
-      const before = describe(tbtn);
-      log("点击「临时对话」（页面可能整页刷新，刷新后会自动续做本任务）");
-      await flushLogs();
-      realClick(tbtn);
-      const ok = await waitFor(tempActive, 4000, 300);
-      const after = describe(findTemp());
-      log(ok ? "已开启临时对话" : `已点击临时对话按钮（未能确认状态）点击前 ${before} → 点击后 ${after}`);
+    if (!job.temporary_chat) return;
+    if (tempActive()) { log("已在临时对话中"); return; }
+    // 临时对话按钮比输入框晚渲染，最多等 12 秒
+    const tbtn = await waitFor(tempButton, 12000, 300);
+    if (!tbtn) {
+      if (tries < 3) return reloadToHome(job, tries + 1, "新对话页没出现「临时对话」按钮");
+      const msg = "没找到「临时对话」按钮";
+      if (cfg.strictTemporary) throw Object.assign(new Error(msg), { code: "temporary_chat", retryable: false });
+      log(`⚠ ${msg}，改用普通新对话`);
       return;
     }
-    const msg = "没找到「临时对话」按钮";
-    if (cfg.strictTemporary) throw Object.assign(new Error(msg), { code: "temporary_chat", retryable: false });
-    log(`⚠ ${msg}，改用普通新对话`);
+    log(`点击「临时对话」${describe(tbtn)}（页面可能整页刷新，刷新后自动续做）`);
+    setPending({ job_id: job.job_id, label: job.label, phase: "temp_clicked", tries });
+    await flushLogs();
+    realClick(tbtn);
+    const ok = await waitFor(tempActive, 5000, 300);
+    log(ok ? "已开启临时对话（页面未刷新）" : `点了临时对话，状态未确认：${tempState().detail}`);
   }
 
   // ------------------------------------------------------------ 第 2 步：上传参考图
@@ -430,10 +453,14 @@
     await sleep(150);
     realClick(btn);
     const res = await captured;
-    if (!res || !res.success) throw new Error((res && res.error) || "没有捕获到下载");
-    if (res.url.startsWith("data:")) return { dataUrl: res.url };
-    if (res.url.startsWith("blob:")) return { dataUrl: await blobToDataUrl(res.url) };
-    return await fetchViaBg(res.url);
+    if (!res || !res.success) throw new Error(`${(res && res.error) || "没有捕获到下载"}${res && res.host ? `（${res.host}）` : ""}`);
+    if (res.local_path) {
+      log(`官方下载已落到本机（来源 ${res.host}${res.fetchError ? `，后台直取失败：${res.fetchError}` : ""}），交给本地服务读取`);
+      return { localPath: res.local_path };
+    }
+    if (res.dataUrl) return res;
+    if (res.url && res.url.startsWith("data:")) return { dataUrl: res.url };
+    throw new Error(`下载地址无法读取（${res.host}）`);
   }
 
   async function grab(img) {
@@ -453,6 +480,7 @@
     for (const [name, fn] of attempts) {
       try {
         const res = await fn();
+        if (res.localPath) return { local_path: res.localPath, method: name };
         const dims = await imageSize(res.dataUrl);
         log(`已取回图片 ${dims}，${Math.round((res.size || res.dataUrl.length * 0.75) / 1024)} KB（${name}）`);
         return { data_url: res.dataUrl, method: name, size: dims };
@@ -498,7 +526,7 @@
 
   function describe(el) {
     if (!el) return null;
-    const attrs = ["aria-label", "data-test-id", "mattooltip", "role", "type", "aria-pressed"]
+    const attrs = ["aria-label", "data-test-id", "mattooltip", "role", "type", "aria-pressed", "aria-checked"]
       .map((a) => el.getAttribute(a) ? `${a}="${el.getAttribute(a).slice(0, 60)}"` : "").filter(Boolean).join(" ");
     const cls = typeof el.className === "string" && el.className ? `.${el.className.trim().split(/\s+/).slice(0, 4).join(".")}` : "";
     return `<${el.tagName.toLowerCase()}${cls}${attrs ? " " + attrs : ""}>${el.tagName === "IMG" ? ` ${el.naturalWidth}×${el.naturalHeight}` : ""}`;
@@ -575,15 +603,17 @@
     ui.current.textContent = `${job.label} · 第 ${job.attempt} 次 · 参考图 ${job.references.length} 张`;
     currentStep = "打开新对话"; setStatus("打开新对话");
     await waitFor(editor, 20000);
-    if (resume) await sleep(1500);   // 等历史回复渲染完，再判断是不是空白页
-    const blankPage = !responses().length && !/\/app\/[0-9a-z_-]{6,}/i.test(location.pathname);
-    if (resume && blankPage) {
-      // 刷新后落在空白页，就是刚开好的新（临时）对话；不再点按钮，避免把临时对话又切回去
-      log(`页面刷新后续做任务 ${job.label}（${tempActive() ? "临时对话已确认" : "未能确认是否临时对话"}）`);
+    if (resume) await sleep(1500);   // 等页面渲染完，再判断是不是空白页
+    if (resume && resume.phase === "temp_clicked" && isBlankChat()) {
+      // 点完临时对话后页面刷新了：这就是刚开好的临时对话，不再点按钮
+      await waitFor(tempActive, 3000, 300);
+      const st = tempState();
+      log(`页面刷新后续做任务 ${job.label}（${st.active ? "临时对话已确认" : `临时对话状态未确认：${st.detail}`}）`);
     } else {
-      log(resume ? `页面刷新后续做任务 ${job.label}，但页面不是空白对话，重新打开` : `领取任务 ${job.label}`);
-      setPending({ job_id: job.job_id, label: job.label, phase: "opening", tries: (resume && resume.tries || 0) + 1 });
-      await openFreshChat(job.temporary_chat);
+      const tries = resume ? resume.tries || 0 : 0;
+      log(resume ? `页面刷新后继续为任务 ${job.label} 打开新对话` : `领取任务 ${job.label}`);
+      setPending({ job_id: job.job_id, label: job.label, phase: "opening", tries });
+      await openFreshChat(job, tries);
       await waitFor(editor, 20000);
     }
     setPending({ job_id: job.job_id, label: job.label, phase: "working" });
@@ -599,7 +629,7 @@
     const images = [];
     for (const img of imgs) images.push(await grab(img));
     const res = await api("/api/runner/complete", { job_id: job.job_id, images });
-    log(`✔ 已保存：${(res.result_paths || []).join(", ")}`);
+    log(`✔ 已保存：${(res.result_paths || []).join(", ")}${res.result_sizes ? `（${res.result_sizes.join("；")}）` : ""}`);
     clearPending();
     currentJob = null;
   }
@@ -628,9 +658,9 @@
         const pending = getPending();
         if (pending && Date.now() - pending.ts < 10 * 60000) {
           clearPending();
-          if (pending.phase === "opening" && (pending.tries || 1) <= 3) {
+          if ((pending.phase === "opening" || pending.phase === "temp_clicked") && (pending.tries || 0) <= 3) {
             task = await api(`/api/runner/resume/${encodeURIComponent(pending.job_id)}`);
-            if (task.has_task) resume = { tries: pending.tries || 1 };
+            if (task.has_task) resume = { tries: pending.tries || 0, phase: pending.phase };
             else { log(`刷新前的任务 ${pending.label} 已不在执行中，领取新任务`); task = null; }
           } else {
             log(`任务 ${pending.label} 执行中页面被刷新，退回队列（不计失败次数）`);

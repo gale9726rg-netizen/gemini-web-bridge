@@ -199,3 +199,16 @@ def test_resume_after_page_reload_and_interrupted(client):
     st = c.post("/api/runner/fail", json={"job_id": job["id"], "error": "执行中页面被刷新", "code": "interrupted"}).json()
     assert st["job_status"] == "queued" and c.get(f"/api/jobs/{job['id']}").json()["attempts"] == 0
     assert c.get(f"/api/runner/resume/{job['id']}").json()["has_task"] is False   # 不在执行中就不给续做
+
+
+def test_complete_from_local_download_file(client):
+    """官方下载落到本机后，插件只传路径；服务读取原样保存并删除临时文件，返回尺寸。"""
+    c, tmp = client
+    job = c.post("/api/jobs", json={"prompt": "x", "output_dir": str(tmp / "out"), "output_name": "dl"}).json()
+    c.get("/api/runner/next")
+    dl = tmp / "Gemini_Generated_Image.png"
+    dl.write_bytes(PNG)
+    res = c.post("/api/runner/complete", json={"job_id": job["id"], "images": [{"local_path": str(dl)}]}).json()
+    out = Path(res["result_paths"][0])
+    assert out.read_bytes() == PNG and not dl.exists()
+    assert "×" in res["result_sizes"][0]

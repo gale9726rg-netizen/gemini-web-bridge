@@ -1,14 +1,16 @@
 {
   "manifest_version": 3,
   "name": "Gemini Web Bridge Runner",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "从本地 Gemini Web Bridge 领取任务：开临时对话、上传参考图、写入提示词、生图并回传到本地。",
   "permissions": ["storage", "downloads"],
   "host_permissions": [
     "http://127.0.0.1/*",
     "http://localhost/*",
     "https://gemini.google.com/*",
-    "https://*.googleusercontent.com/*"
+    "https://*.googleusercontent.com/*",
+    "https://*.google.com/*",
+    "https://*.gstatic.com/*"
   ],
   "background": { "service_worker": "background.js" },
   "content_scripts": [
