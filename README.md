@@ -1,0 +1,118 @@
+# Gemini Web Bridge
+
+通用的「浏览器插件自动操控 Gemini 网页端生图」小工具。
+任何工作流只管提交 **提示词**（参考图可选，0 张或多张都行），拿回 **图片文件路径**。
+图片按 Gemini 给的原图原样保存，不裁切、不转码、不限尺寸；尺寸和比例写在提示词里由 Gemini 决定。
+
+```
+你的工作流 ──HTTP/Python──▶ 本地桥接服务 ◀──轮询── Chrome 插件 ──操控──▶ gemini.google.com
+   (submit / wait)          (任务队列+存图)         (临时对话/传图/写提示词/抓图)
+```
+
+## 1. 安装（一次）
+
+```powershell
+cd D:\AIWorkSpace\gemini-web-bridge
+python -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+Chrome（或 Ego 等 Chromium 浏览器）→ 扩展程序 → 开启开发者模式 → 加载已解压的扩展 → 选 `extension` 文件夹。
+**旧的 Banner 插件请先停用**，两个同时注入 Gemini 页面会互相抢输入框。
+
+## 2. 每次使用
+
+```powershell
+.\start.ps1 -Open          # 启动服务并打开 https://gemini.google.com/app?bridge=1
+```
+
+Gemini 页面右下角出现「Gemini Web Bridge」面板：点 **开始**（或带 `?bridge=1` 打开、或勾「自动」）。
+插件空闲时每 5 秒问一次队列，有任务就自动执行，页面可以一直开着。
+
+**第一次用 / Gemini 改版后，先点面板上的「诊断」**：逐项检查输入框、新对话、临时对话、上传、生成图、下载按钮能否定位，
+结果显示在面板里，同时存到 `bridge_workspace/diagnostics/` 并复制到剪贴板。建议先在 Gemini 里手动生成一张图再点诊断，这样生成图和下载按钮也能一起检测。
+命令行查看：`python -m gemini_bridge diag`。
+
+## 3. 从工作流里调用
+
+**Python（推荐）**
+```python
+from gemini_bridge import GeminiBridgeClient
+bridge = GeminiBridgeClient()
+paths = bridge.generate("提示词…")                                    # 纯提示词
+paths = bridge.generate("提示词…", reference_images=["D:/refs/a.jpg"],  # 带参考图
+                        output_dir="D:/out", output_name="a_hero")
+```
+批量：`bridge.submit_many([...])` 之后 `bridge.wait(ids)`。
+
+**命令行**
+```powershell
+python -m gemini_bridge gen "提示词或 prompt.txt" -o D:/out -n a_hero
+python -m gemini_bridge gen "提示词" -r D:/refs/a.jpg -r D:/refs/b.jpg -o D:/out   # 参考图可选、可多张
+python -m gemini_bridge batch jobs.json --wait
+python -m gemini_bridge import-txt D:/AIWorkSpace/Banner更新/gemini_workspace/tableware/ready   # 兼容旧 .txt 任务
+python -m gemini_bridge status | list | retry <id> | cancel <id> | pause | resume
+python -m gemini_bridge diag                 # 最近一次诊断报告
+python -m gemini_bridge selectors [--init]   # 查看 / 生成选择器覆盖文件
+```
+
+**任何语言（HTTP）**：`POST http://127.0.0.1:8765/api/jobs`，轮询 `GET /api/jobs/{id}` 直到 `status` 为 `done`，读 `result_paths`。
+
+### 任务字段
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| prompt | 必填 | 提示词（换行会自动压成一行再写入） |
+| reference_images | [] | 可选。本地图片路径，可多张，单张 ≤15MB；为空就是纯提示词生图 |
+| output_dir / output_name | 工作区 outputs / 任务 id | 结果位置；扩展名按图片实际格式；多图时追加 `_2`、`_3` |
+| temporary_chat | true | 每个任务开新的临时对话 |
+| max_attempts | 2 | 失败自动重试次数 |
+| timeout_sec | 240 | 单次等待生图上限 |
+| priority | 0 | 越大越先做 |
+| tag / metadata | | 业务分组与自定义信息，原样返回；`list --tag banner` 可按前缀筛选 |
+
+## 4. 稳定性设计
+
+- **队列落盘**：每个任务一个 JSON（`bridge_workspace/jobs/`），服务重启不丢；执行中的任务会回到队列。
+- **掉线回收**：插件领了任务却没回报（页面刷新、浏览器关了），超时后自动重新排队。
+- **额度用完**：识别到 “limit resets / 已达到限额” 时，任务退回队列且**不计失败次数**；从提示里读出恢复时间（如 `resets 07:42`、`in 3 hours`、`明天 08:00`），暂停到那个点再多等 1 分钟后自动继续。读不出时暂停 30 分钟（`GEMINI_BRIDGE_QUOTA_PAUSE` 秒可调）。`resume` 可手动恢复。
+- **拒绝/无图**：回复结束 20 秒仍无图 → 记 `refused` / `no_image`，按次数重试。
+- **参考图上传三连**：粘贴 → 文件选择框 → 拖放，依次尝试，并以输入区出现缩略图为准；上传未完成不会点发送。
+- **等图**：用 MutationObserver 监听页面，出图即响应；图片 2.5 秒不再变化才算定稿，避免抓到占位图。
+- **取原图三级兜底**：① googleusercontent 地址换成 `=s0` 取原尺寸 → ② 点 Gemini 自带的「下载完整尺寸」按钮，插件截住这次下载（不会在下载文件夹留文件）→ ③ 页面显示的图。日志会写明用了哪种方式和图片像素。
+- **日志落盘**：面板日志自动写到 `bridge_workspace/logs/runner-日期.log`；面板「复制日志」可一键复制。
+- **失败现场**：每次失败把出错步骤、输入区和最后一条回复的 HTML 存到 `bridge_workspace/failures/`，发给开发者即可定位。
+- **刷新不中断**：Gemini 开临时对话会整页刷新，插件刷新后自动续做当前任务，面板日志保留（最多 200 行，按标签页）。
+- **退回当前**：面板上的按钮可把卡住的任务退回队列。
+
+## 5. Gemini 改版怎么办
+
+1. 面板点「诊断」，看哪一项是 ✘。
+2. **不用改插件**：运行 `python -m gemini_bridge selectors --init` 生成 `bridge_workspace/selectors.json`，在对应键里填新选择器后保存，约 10 秒内插件自动生效（面板日志会显示「已加载选择器覆盖」）。
+   - 列表类（如 `editor`、`tempChat`）：填的项排在默认值前面优先尝试，默认值继续兜底。
+   - 文字/正则类（如 `quotaText`）：写成 `"/表达式/i"`，整体替换默认值。
+   - 所有可用键和默认值见插件自动生成的 `bridge_workspace/selectors.default.json`。
+3. 确认稳定后，再把选择器合进 `extension/selectors.js` 的默认值。
+
+## 6. 测试
+
+```powershell
+python -m pytest -q tests      # 不需要浏览器，模拟插件跑完整流程（装了 node 会顺带测额度时间解析）
+```
+
+## 7. 示例
+
+- `examples/minimal.py`：单张图最小接入
+- `examples/batch_prompts.py`：一个文件夹的 .txt/.md 提示词批量生图；同名图片（chair.txt + chair.jpg）自动当参考图
+
+需要裁切、压缩、上传等后续步骤，由各自的工作流在拿到 `result_paths` 后自己处理，工具本身保持通用。
+
+## 更新记录
+
+- **0.3.2**：每个任务独立临时对话不怕整页刷新：面板日志和未上传日志存在标签页 sessionStorage，刷新后自动接上；开对话前把任务记下，刷新后凭 `/api/runner/resume/{id}` 续做同一个任务（不重新领、不等锁超时）；若在出图阶段意外刷新，任务以 `interrupted` 退回队列且不计失败次数。
+
+- **0.3.1**：根据真实页面诊断修正：页面图是 blob 预览图（1126×928）时，改为优先用「下载完整尺寸」按钮取原图，失败再退回预览图；临时对话按钮最多等 8 秒（只在空白新对话页出现），点击前后状态写进日志；诊断在对话页不再把临时对话按钮算作必需项；上传按钮选择器排除「灯箱」误匹配。
+
+- **0.3.0**：面板「诊断」一键自检；选择器热更新（`selectors.json`）；MutationObserver 等图 + 官方下载按钮兜底取原图；额度恢复时间精确暂停；日志与失败现场落盘。插件新增 `downloads` 权限（用于截住下载按钮的地址）。
+- **0.2.0**：改为通用插件，去掉裁切/转码/固定尺寸，参考图可选。
+- **0.1.0**：首版。
