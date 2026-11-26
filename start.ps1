@@ -1,4 +1,4 @@
-param(
+﻿param(
     [int]$Port = 8765,
     [string]$Workspace = "bridge_workspace",
     [switch]$Open
@@ -12,4 +12,4 @@ if (-not (Test-Path ".venv")) {
 }
 $cliArgs = @("-m", "gemini_bridge", "serve", "--port", $Port, "--workspace", $Workspace)
 if ($Open) { $cliArgs += "--open" }
-.venv\Scripts\python.exe @args
+.venv\Scripts\python.exe @cliArgs

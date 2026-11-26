@@ -67,10 +67,14 @@ class JobStore:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 known = set(Job.__dataclass_fields__)
                 job = Job(**{k: v for k, v in data.items() if k in known})
-                # 服务重启时，未完成的 running 任务回到队列
+                # 服务重启时，未完成的 running 任务回到队列且不白白消耗尝试次数
                 if job.status == RUNNING:
                     job.status = QUEUED
-                self._jobs[job.id] = job
+                    job.attempts = max(0, job.attempts - 1)
+                    self._jobs[job.id] = job
+                    self.save(job)
+                else:
+                    self._jobs[job.id] = job
             except Exception as exc:  # noqa: BLE001
                 print(f"[store] 跳过损坏的任务文件 {path.name}: {exc}")
 
@@ -104,13 +108,19 @@ class JobStore:
 
     # ---------- 调度 ----------
     def claim_next(self, lock_timeout: float) -> Optional[Job]:
-        """领取下一个任务；超时未回报的 running 任务视为掉线，重新排队。"""
+        """领取下一个任务；超时未回报的 running 任务视为掉线，按重试上限重新排队或标记失败。"""
         now = time.time()
         with self.lock:
             for job in self._jobs.values():
                 if job.status == RUNNING and now - job.started_at > max(lock_timeout, job.timeout_sec + 60):
-                    job.status = QUEUED
-                    job.error = "浏览器端超时未回报，已重新排队"
+                    if job.attempts >= job.max_attempts:
+                        job.status = FAILED
+                        job.error = "浏览器端超时未回报，已达最大重试次数"
+                        job.error_code = "lock_timeout"
+                        job.finished_at = now
+                    else:
+                        job.status = QUEUED
+                        job.error = "浏览器端超时未回报，已重新排队"
                     self.save(job)
             queued = [j for j in self._jobs.values() if j.status == QUEUED]
             if not queued:
@@ -123,6 +133,23 @@ class JobStore:
             job.error_code = ""
             self.save(job)
             return job
+
+    def prune(self, max_age_days: float = 30.0) -> int:
+        """清理早于 max_age_days 天的已终态任务 JSON（不影响排队/执行中任务和输出图片）。"""
+        if max_age_days <= 0:
+            return 0
+        cutoff = time.time() - max_age_days * 86400
+        removed = 0
+        with self.lock:
+            for job_id, job in list(self._jobs.items()):
+                if job.status in FINAL_STATES and (job.finished_at or job.created_at) < cutoff:
+                    self._jobs.pop(job_id, None)
+                    try:
+                        self._path(job_id).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    removed += 1
+        return removed
 
     def output_dir_for(self, job: Job) -> Path:
         directory = Path(job.output_dir).expanduser() if job.output_dir else self.outputs_dir

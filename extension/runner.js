@@ -15,12 +15,23 @@
   let selectorsRev = null;
   const DEFAULTS = { bridgeUrl: "http://127.0.0.1:8765", autoStart: false, strictTemporary: false };
   const RUN_FLAG = "gwb_running";           // sessionStorage：页面刷新后自动续跑
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const abortErr = (signal) => (signal && signal.reason) || Object.assign(new Error("手动退回"), { code: "manual", retryable: true });
+  const checkAborted = (signal) => { if (signal && signal.aborted) throw abortErr(signal); };
+  function sleep(ms, signal) {
+    if (signal && signal.aborted) return Promise.reject(abortErr(signal));
+    return new Promise((resolve, reject) => {
+      const onAbort = () => { clearTimeout(t); reject(abortErr(signal)); };
+      const t = setTimeout(() => { if (signal) signal.removeEventListener("abort", onAbort); resolve(); }, ms);
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
 
   let cfg = { ...DEFAULTS };
   let running = false;
+  let loopActive = false;
   let busy = false;
   let currentJob = null;
+  let jobAbort = null;
   let currentStep = "";
   const logBuffer = [];
   const seenImages = new Set();
@@ -151,18 +162,19 @@
     for (const sel of list) root.querySelectorAll(sel).forEach((el) => out.add(el));
     return [...out];
   }
-  function byText(regex, root = document) {
+  function byText(regex, root = document, filter = () => true) {
     return [...root.querySelectorAll("button, a, [role='button'], [role='menuitem']")].find((el) => {
       const label = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("mattooltip") || ""} ${el.textContent || ""}`.trim();
-      return visible(el) && regex.test(label) && !el.closest("#gwb-hud");
+      return visible(el) && regex.test(label) && !el.closest("#gwb-hud") && filter(el);
     });
   }
-  async function waitFor(fn, timeout, interval = 400) {
+  async function waitFor(fn, timeout, interval = 400, signal = null) {
     const t0 = Date.now();
     while (Date.now() - t0 < timeout) {
+      checkAborted(signal);
       const v = fn();
       if (v) return v;
-      await sleep(interval);
+      await sleep(interval, signal);
     }
     return null;
   }
@@ -185,9 +197,12 @@
   // ------------------------------------------------------------ 第 1 步：新的（临时）对话
   // 顺序：先到空白的新对话页（点「发起新对话」，不行就整页跳到 /app）→ 等「临时对话」按钮出现 → 点它。
   // 点临时对话可能整页刷新：点之前在 sessionStorage 记 phase=temp_clicked，刷新后直接续做，不再点第二次（否则会切回普通对话）。
-  const GEMINI_HOME = "https://gemini.google.com/app";
+  const geminiHome = () => {
+    const m = location.pathname.match(/^(\/u\/\d+)\//);
+    return `${location.origin}${m ? m[1] : ""}/app`;
+  };
   const isBlankChat = () => !responses().length && !/\/app\/[0-9a-z_-]{6,}/i.test(location.pathname);
-  const tempButton = () => q(S.tempChat, document, outsideChat) || byText(S.tempChatText);
+  const tempButton = () => q(S.tempChat, document, outsideChat) || byText(S.tempChatText, document, outsideChat);
 
   function tempState() {
     const btn = tempButton();
@@ -202,29 +217,30 @@
   }
   const tempActive = () => tempState().active;
 
-  async function reloadToHome(job, tries, why) {
+  async function reloadToHome(job, tries, why, signal) {
+    checkAborted(signal);
     log(`${why}，整页打开新对话页（第 ${tries} 次）`);
     setPending({ job_id: job.job_id, label: job.label, phase: "opening", tries });
     await flushLogs();
-    location.assign(GEMINI_HOME);
-    await new Promise(() => {});   // 页面即将刷新，刷新后由 loop 续做
+    location.assign(geminiHome());
+    await sleep(60000, signal);    // 页面即将刷新，刷新后由 loop 续做
   }
 
-  async function openFreshChat(job, tries) {
+  async function openFreshChat(job, tries, signal) {
     if (!isBlankChat()) {
-      const btn = q(S.newChat) || byText(S.newChatText);
-      if (btn) { log("点击「发起新对话」"); await flushLogs(); realClick(btn); await waitFor(isBlankChat, 6000, 300); }
+      const btn = q(S.newChat, document, outsideChat) || byText(S.newChatText, document, outsideChat);
+      if (btn) { log("点击「发起新对话」"); await flushLogs(); realClick(btn); await waitFor(isBlankChat, 6000, 300, signal); }
       if (!isBlankChat()) {
-        if (tries < 3) return reloadToHome(job, tries + 1, btn ? "点了新对话但页面没变空白" : "没找到「发起新对话」按钮");
+        if (tries < 3) return reloadToHome(job, tries + 1, btn ? "点了新对话但页面没变空白" : "没找到「发起新对话」按钮", signal);
         log("⚠ 打不开新对话，继续在当前对话中执行");
       }
     }
     if (!job.temporary_chat) return;
     if (tempActive()) { log("已在临时对话中"); return; }
     // 临时对话按钮比输入框晚渲染，最多等 12 秒
-    const tbtn = await waitFor(tempButton, 12000, 300);
+    const tbtn = await waitFor(tempButton, 12000, 300, signal);
     if (!tbtn) {
-      if (tries < 3) return reloadToHome(job, tries + 1, "新对话页没出现「临时对话」按钮");
+      if (tries < 3) return reloadToHome(job, tries + 1, "新对话页没出现「临时对话」按钮", signal);
       const msg = "没找到「临时对话」按钮";
       if (cfg.strictTemporary) throw Object.assign(new Error(msg), { code: "temporary_chat", retryable: false });
       log(`⚠ ${msg}，改用普通新对话`);
@@ -234,7 +250,7 @@
     setPending({ job_id: job.job_id, label: job.label, phase: "temp_clicked", tries });
     await flushLogs();
     realClick(tbtn);
-    const ok = await waitFor(tempActive, 5000, 300);
+    const ok = await waitFor(tempActive, 5000, 300, signal);
     log(ok ? "已开启临时对话（页面未刷新）" : `点了临时对话，状态未确认：${tempState().detail}`);
   }
 
@@ -247,7 +263,11 @@
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     return new File([bytes], ref.name || `ref.${mime.split("/")[1]}`, { type: mime, lastModified: Date.now() });
   }
-  const previewCount = () => qAll(S.filePreview, inputArea()).filter((el) => outsideChat(el) && visible(el)).length;
+  function previewCount() {
+    const els = qAll(S.filePreview, inputArea()).filter((el) => outsideChat(el) && visible(el));
+    // 去重嵌套：外层预览容器与内部 <img> 同时命中时只算 1 张
+    return els.filter((el) => !els.some((other) => other !== el && other.contains(el))).length;
+  }
   const uploadBusy = () => qAll(S.uploadBusy, inputArea()).some(visible);
 
   async function tryPaste(files) {
@@ -261,10 +281,10 @@
     const dt = new DataTransfer(); files.forEach((f) => dt.items.add(f));
     for (const type of ["dragenter", "dragover", "drop"]) target.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
   }
-  async function tryFileInput(files) {
+  async function tryFileInput(files, signal) {
     let input = document.querySelector("input[type='file']");
     if (!input) {
-      const menu = q(S.uploadMenuButton); if (menu) { realClick(menu); await sleep(800); }
+      const menu = q(S.uploadMenuButton); if (menu) { realClick(menu); await sleep(800, signal); }
       input = document.querySelector("input[type='file']");
     }
     if (!input) return;
@@ -275,21 +295,37 @@
     document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
   }
 
-  async function uploadReferences(refs) {
+  async function uploadReferences(job, signal) {
+    const refs = job.references;
     if (!refs || !refs.length) return;
-    const files = refs.map(dataUrlToFile);
+    const files = [];
+    for (let i = 0; i < refs.length; i++) {
+      checkAborted(signal);
+      let ref = refs[i];
+      if (!ref.data_url) {
+        const idx = ref.index ?? i;
+        ref = await api(`/api/runner/jobs/${encodeURIComponent(job.job_id)}/references/${idx}`);
+      }
+      files.push(dataUrlToFile(ref));
+    }
     const before = previewCount();
     const want = before + files.length;
     for (const [name, method] of [["粘贴", tryPaste], ["文件选择", tryFileInput], ["拖放", tryDrop]]) {
-      await method(files);
-      const ok = await waitFor(() => previewCount() >= want, 8000);
+      const added = Math.max(0, previewCount() - before);
+      if (added >= files.length) break;
+      const remaining = added > 0 ? files.slice(added) : files;
+      await method(remaining, signal);
+      const ok = await waitFor(() => previewCount() >= want, 8000, 400, signal);
       if (ok) { log(`参考图已通过「${name}」放入（${files.length} 张）`); break; }
-      if (previewCount() > before) { log(`「${name}」只放入了部分参考图，继续等待`); }
+      if (previewCount() > before + added) {
+        log(`「${name}」已放入部分参考图（${previewCount() - before}/${files.length}），等待渲染完成`);
+        if (await waitFor(() => previewCount() >= want || !uploadBusy(), 6000, 400, signal) && previewCount() >= want) break;
+      }
     }
     if (previewCount() < want) throw Object.assign(new Error(`参考图上传失败（预览 ${previewCount() - before}/${files.length}）`), { code: "upload" });
     // 等上传转圈结束、发送按钮可用
-    await waitFor(() => !uploadBusy(), 60000);
-    await sleep(800);
+    await waitFor(() => !uploadBusy(), 60000, 400, signal);
+    await sleep(800, signal);
   }
 
   // ------------------------------------------------------------ 第 3 步：写入提示词并发送
@@ -312,8 +348,8 @@
     return norm(ed.value ?? ed.innerText);
   }
 
-  async function sendPrompt(prompt) {
-    const ed = await waitFor(editor, 30000);
+  async function sendPrompt(prompt, signal) {
+    const ed = await waitFor(editor, 30000, 400, signal);
     if (!ed) throw Object.assign(new Error("没找到 Gemini 输入框"), { code: "editor" });
     const text = norm(prompt);
     const actual = writePrompt(ed, text);
@@ -322,16 +358,16 @@
       throw Object.assign(new Error(`提示词写入校验失败（${actual.length}/${text.length}）`), { code: "editor" });
     }
     log(`提示词已写入（${actual.length}/${text.length} 字）`);
-    const btn = await waitFor(sendButton, 60000, 500);
+    const btn = await waitFor(sendButton, 60000, 500, signal);
     if (!btn) throw Object.assign(new Error("发送按钮一直不可用（可能参考图仍在上传）"), { code: "send" });
-    await sleep(500);
+    await sleep(500, signal);
+    const before = responses().length;
     realClick(btn);
     // 确认真的发出去了：出现新回复或开始生成
-    const before = responses().length;
-    const sent = await waitFor(() => responses().length > before || isGenerating(), 15000);
+    const sent = await waitFor(() => responses().length > before || isGenerating(), 15000, 400, signal);
     if (!sent) {
       ed.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
-      if (!(await waitFor(() => responses().length > before || isGenerating(), 10000))) {
+      if (!(await waitFor(() => responses().length > before || isGenerating(), 10000, 400, signal))) {
         throw Object.assign(new Error("点击发送后没有反应"), { code: "send" });
       }
     }
@@ -342,7 +378,8 @@
     const found = new Set();
     for (const sel of S.generatedImage) {
       resp.querySelectorAll(sel).forEach((img) => {
-        if (img.tagName === "IMG" && img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256 && !seenImages.has(img.src) && !img.closest("user-query")) found.add(img);
+        const key = img.currentSrc || img.src;
+        if (img.tagName === "IMG" && img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256 && key && !seenImages.has(key) && !img.closest("user-query")) found.add(img);
       });
       if (found.size) break;
     }
@@ -350,20 +387,25 @@
   }
 
   // 用 MutationObserver 监听页面变化，有变化立刻检查；另有 2 秒兜底定时检查
-  function waitForImages(baseline, timeoutSec) {
+  function waitForImages(baseline, timeoutSec, signal) {
     return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) return reject(abortErr(signal));
       const t0 = Date.now();
       let finishedAt = 0, settled = false, checking = false, pendingAgain = false, stableTimer = null, lastKey = "";
       const done = (fn, v) => {
         if (settled) return; settled = true;
         observer.disconnect(); clearInterval(tick); clearTimeout(stableTimer);
+        if (signal) signal.removeEventListener("abort", onAbort);
         fn(v);
       };
+      const onAbort = () => done(reject, abortErr(signal));
+      if (signal) signal.addEventListener("abort", onAbort, { once: true });
       const check = () => {
         if (settled) return;
         if (checking) { pendingAgain = true; return; }
         checking = true;
         try {
+          if (signal && signal.aborted) return done(reject, abortErr(signal));
           if (!running) return done(reject, Object.assign(new Error("已手动停止"), { code: "stopped" }));
           if (Date.now() - t0 > timeoutSec * 1000) return done(reject, Object.assign(new Error(`等待生成图超时（${timeoutSec}s）`), { code: "timeout" }));
           setStatus(`Gemini 生图中… ${Math.round((Date.now() - t0) / 1000)}s`);
@@ -384,11 +426,13 @@
               clearTimeout(stableTimer);
               stableTimer = setTimeout(() => {
                 const now = candidateImages(last);
-                done(resolve, now.length ? now : imgs);
+                if (now.length) done(resolve, now);
+                else { stableTimer = null; lastKey = ""; }
               }, 2500);
             }
             return;
           }
+          if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; lastKey = ""; }
           if (!isGenerating()) {
             finishedAt = finishedAt || Date.now();
             if (Date.now() - finishedAt > 20000) {
@@ -491,20 +535,31 @@
 
   // ------------------------------------------------------------ 选择器热更新
   async function loadSelectors() {
+    let res;
+    try { res = await api("/api/selectors"); }
+    catch (e) { log(`选择器覆盖加载失败，使用默认：${e.message}`); return; }
+    if (res.error) {
+      if (selectorsRev !== res.rev) log(`选择器覆盖无效，已忽略：${res.error}`);
+      selectorsRev = res.rev;
+      return;
+    }
     try {
-      const res = await api("/api/selectors");
       const over = res.overrides || {};
+      const next = {};
       for (const [k, v] of Object.entries(DEFAULT_SEL)) {
         if (Array.isArray(v)) {
           const extra = Array.isArray(over[k]) ? over[k] : [];
-          S[k] = [...new Set([...extra, ...v])];        // 覆盖项排在前面，默认项继续兜底
-        } else S[k] = decodeSel(over[k] !== undefined ? over[k] : v);
+          next[k] = [...new Set([...extra, ...v])];        // 覆盖项排在前面，默认项继续兜底
+        } else next[k] = decodeSel(over[k] !== undefined ? over[k] : v);
       }
-      for (const [k, v] of Object.entries(over)) if (!(k in DEFAULT_SEL)) S[k] = Array.isArray(v) ? v : decodeSel(v);
+      for (const [k, v] of Object.entries(over)) if (!(k in DEFAULT_SEL)) next[k] = Array.isArray(v) ? v : decodeSel(v);
+      Object.assign(S, next);
       const n = Object.keys(over).length;
       if (selectorsRev !== null || n) log(n ? `已加载选择器覆盖 ${n} 项（${Object.keys(over).join(", ")}）` : "选择器覆盖已清空，使用默认");
-      selectorsRev = res.rev;
-    } catch (e) { log(`选择器覆盖加载失败，使用默认：${e.message}`); selectorsRev = undefined; }
+    } catch (e) {
+      log(`选择器正则解析失败，继续使用原配置：${e.message}`);
+    }
+    selectorsRev = res.rev;
   }
 
   // ------------------------------------------------------------ 失败现场 & 诊断
@@ -600,38 +655,49 @@
   // ------------------------------------------------------------ 主流程
   async function runJob(job, resume) {
     currentJob = job;
-    ui.current.textContent = `${job.label} · 第 ${job.attempt} 次 · 参考图 ${job.references.length} 张`;
-    currentStep = "打开新对话"; setStatus("打开新对话");
-    await waitFor(editor, 20000);
-    if (resume) await sleep(1500);   // 等页面渲染完，再判断是不是空白页
-    if (resume && resume.phase === "temp_clicked" && isBlankChat()) {
-      // 点完临时对话后页面刷新了：这就是刚开好的临时对话，不再点按钮
-      await waitFor(tempActive, 3000, 300);
-      const st = tempState();
-      log(`页面刷新后续做任务 ${job.label}（${st.active ? "临时对话已确认" : `临时对话状态未确认：${st.detail}`}）`);
-    } else {
-      const tries = resume ? resume.tries || 0 : 0;
-      log(resume ? `页面刷新后继续为任务 ${job.label} 打开新对话` : `领取任务 ${job.label}`);
-      setPending({ job_id: job.job_id, label: job.label, phase: "opening", tries });
-      await openFreshChat(job, tries);
-      await waitFor(editor, 20000);
+    jobAbort = new AbortController();
+    const signal = jobAbort.signal;
+    try {
+      ui.current.textContent = `${job.label} · 第 ${job.attempt} 次 · 参考图 ${job.references.length} 张`;
+      currentStep = "打开新对话"; setStatus("打开新对话");
+      await waitFor(editor, 20000, 400, signal);
+      if (resume) await sleep(1500, signal);   // 等页面渲染完，再判断是不是空白页
+      if (resume && resume.phase === "temp_clicked" && isBlankChat()) {
+        // 点完临时对话后页面刷新了：这就是刚开好的临时对话，不再点按钮
+        await waitFor(tempActive, 3000, 300, signal);
+        const st = tempState();
+        log(`页面刷新后续做任务 ${job.label}（${st.active ? "临时对话已确认" : `临时对话状态未确认：${st.detail}`}）`);
+      } else {
+        const tries = resume ? resume.tries || 0 : 0;
+        log(resume ? `页面刷新后继续为任务 ${job.label} 打开新对话` : `领取任务 ${job.label}`);
+        setPending({ job_id: job.job_id, label: job.label, phase: "opening", tries });
+        await openFreshChat(job, tries, signal);
+        await waitFor(editor, 20000, 400, signal);
+      }
+      setPending({ job_id: job.job_id, label: job.label, phase: "working" });
+      currentStep = "上传参考图"; setStatus("上传参考图");
+      await uploadReferences(job, signal);
+      currentStep = "写入提示词"; setStatus("写入提示词");
+      const baseline = responses().length;
+      await sendPrompt(job.prompt_single_line || job.prompt, signal);
+      currentStep = "Gemini 生图中…"; setStatus("Gemini 生图中…");
+      const imgs = await waitForImages(baseline, job.timeout_sec || 240, signal);
+      imgs.forEach((img) => seenImages.add(img.currentSrc || img.src));
+      currentStep = "回传图片"; setStatus("回传图片");
+      const images = [];
+      for (const img of imgs) {
+        checkAborted(signal);
+        images.push(await grab(img));
+      }
+      checkAborted(signal);
+      const res = await api("/api/runner/complete", { job_id: job.job_id, images });
+      if (res.ignored) log(`⚠ 任务 ${job.label} 已被忽略（服务端状态：${res.status}）`);
+      else log(`✔ 已保存：${(res.result_paths || []).join(", ")}${res.result_sizes ? `（${res.result_sizes.join("；")}）` : ""}`);
+      clearPending();
+    } finally {
+      jobAbort = null;
+      currentJob = null;
     }
-    setPending({ job_id: job.job_id, label: job.label, phase: "working" });
-    currentStep = "上传参考图"; setStatus("上传参考图");
-    await uploadReferences(job.references);
-    currentStep = "写入提示词"; setStatus("写入提示词");
-    const baseline = responses().length;
-    await sendPrompt(job.prompt_single_line || job.prompt);
-    currentStep = "Gemini 生图中…"; setStatus("Gemini 生图中…");
-    const imgs = await waitForImages(baseline, job.timeout_sec || 240);
-    imgs.forEach((img) => seenImages.add(img.src));
-    currentStep = "回传图片"; setStatus("回传图片");
-    const images = [];
-    for (const img of imgs) images.push(await grab(img));
-    const res = await api("/api/runner/complete", { job_id: job.job_id, images });
-    log(`✔ 已保存：${(res.result_paths || []).join(", ")}${res.result_sizes ? `（${res.result_sizes.join("；")}）` : ""}`);
-    clearPending();
-    currentJob = null;
   }
 
   async function reportFail(job, err) {
@@ -649,49 +715,56 @@
   }
 
   async function loop() {
+    if (loopActive) return;
+    loopActive = true;
     let idleNoted = false;
-    while (running) {
-      if (busy) { await sleep(500); continue; }
-      busy = true;
-      try {
-        let task, resume = null;
-        const pending = getPending();
-        if (pending && Date.now() - pending.ts < 10 * 60000) {
-          clearPending();
-          if ((pending.phase === "opening" || pending.phase === "temp_clicked") && (pending.tries || 0) <= 3) {
-            task = await api(`/api/runner/resume/${encodeURIComponent(pending.job_id)}`);
-            if (task.has_task) resume = { tries: pending.tries || 0, phase: pending.phase };
-            else { log(`刷新前的任务 ${pending.label} 已不在执行中，领取新任务`); task = null; }
-          } else {
-            log(`任务 ${pending.label} 执行中页面被刷新，退回队列（不计失败次数）`);
-            await api("/api/runner/fail", { job_id: pending.job_id, error: "执行中页面被刷新", code: "interrupted", retryable: true }).catch(() => {});
+    try {
+      while (running) {
+        if (busy) { await sleep(500); continue; }
+        busy = true;
+        try {
+          let task, resume = null;
+          const pending = getPending();
+          if (pending && Date.now() - pending.ts < 10 * 60000) {
+            if ((pending.phase === "opening" || pending.phase === "temp_clicked") && (pending.tries || 0) <= 3) {
+              task = await api(`/api/runner/resume/${encodeURIComponent(pending.job_id)}?inline_refs=0`);
+              clearPending();
+              if (task.has_task) resume = { tries: pending.tries || 0, phase: pending.phase };
+              else { log(`刷新前的任务 ${pending.label} 已不在执行中，领取新任务`); task = null; }
+            } else {
+              log(`任务 ${pending.label} 执行中页面被刷新，退回队列（不计失败次数）`);
+              await api("/api/runner/fail", { job_id: pending.job_id, error: "执行中页面被刷新", code: "interrupted", retryable: true });
+              clearPending();
+            }
+          } else if (pending) clearPending();
+          if (!task) task = await api("/api/runner/next?inline_refs=0");
+          if (task.selectors_rev !== undefined && task.selectors_rev !== selectorsRev) await loadSelectors();
+          if (!task.has_task) {
+            if (task.paused) {
+              const until = task.paused_until ? `，预计 ${new Date(task.paused_until * 1000).toLocaleTimeString()} 恢复` : "";
+              setStatus(`已暂停：${task.reason || ""}${until}`);
+            } else {
+              setStatus("队列空闲，等待新任务…");
+              if (!idleNoted) log("队列为空，继续监听");
+            }
+            idleNoted = true;
+            await sleep(5000);
+            continue;
           }
-        } else if (pending) clearPending();
-        if (!task) task = await api("/api/runner/next");
-        if (task.selectors_rev !== undefined && task.selectors_rev !== selectorsRev) await loadSelectors();
-        if (!task.has_task) {
-          if (task.paused) {
-            const until = task.paused_until ? `，预计 ${new Date(task.paused_until * 1000).toLocaleTimeString()} 恢复` : "";
-            setStatus(`已暂停：${task.reason || ""}${until}`);
-          } else {
-            setStatus("队列空闲，等待新任务…");
-            if (!idleNoted) log("队列为空，继续监听");
-          }
-          idleNoted = true;
-          await sleep(5000);
-          continue;
-        }
-        idleNoted = false;
-        try { await runJob(task, resume); }
-        catch (err) { await reportFail(task, err); await sleep(err.code === "quota" ? 3000 : 4000); }
-        await sleep(2000);
-      } catch (err) {
-        setStatus("本地服务连接失败，重试中…");
-        log(err.message);
-        await sleep(8000);
-      } finally { busy = false; }
+          idleNoted = false;
+          try { await runJob(task, resume); }
+          catch (err) { await reportFail(task, err); await sleep(err.code === "quota" ? 3000 : 4000); }
+          await sleep(2000);
+        } catch (err) {
+          setStatus("本地服务连接失败，重试中…");
+          log(err.message);
+          await sleep(8000);
+        } finally { busy = false; }
+      }
+      setStatus("已停止");
+    } finally {
+      loopActive = false;
     }
-    setStatus("已停止");
   }
 
   function start() {
@@ -713,9 +786,10 @@
     try { await navigator.clipboard.writeText(ui.log.textContent); log("日志已复制到剪贴板"); }
     catch (_) { log("复制失败，可直接发 bridge_workspace/logs/ 下的日志文件"); }
   };
-  $(".gwb-skip").onclick = async () => {
-    if (!currentJob) return log("当前没有任务");
-    await reportFail(currentJob, Object.assign(new Error("手动退回"), { code: "manual", retryable: true }));
+  $(".gwb-skip").onclick = () => {
+    if (!currentJob || !jobAbort) return log("当前没有任务");
+    log(`正在退回当前任务 ${currentJob.label}…`);
+    jobAbort.abort(Object.assign(new Error("手动退回"), { code: "manual", retryable: true }));
   };
 
   chrome.storage.local.get(DEFAULTS, (stored) => {

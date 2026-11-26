@@ -212,3 +212,210 @@ def test_complete_from_local_download_file(client):
     out = Path(res["result_paths"][0])
     assert out.read_bytes() == PNG and not dl.exists()
     assert "×" in res["result_sizes"][0]
+
+
+def test_lazy_reference_loading(client):
+    c, tmp = client
+    ref1 = tmp / "a.jpg"
+    ref2 = tmp / "b.png"
+    ref1.write_bytes(JPG)
+    ref2.write_bytes(PNG)
+    job = c.post("/api/jobs", json={"prompt": "p", "reference_images": [str(ref1), str(ref2)]}).json()
+
+    task = c.get("/api/runner/next", params={"inline_refs": "0"}).json()
+    assert task["has_task"] and len(task["references"]) == 2
+    assert "data_url" not in task["references"][0]
+    assert task["references"][0]["index"] == 0 and task["references"][0]["size"] == len(JPG)
+
+    resumed = c.get(f"/api/runner/resume/{job['id']}", params={"inline_refs": "0"}).json()
+    assert resumed["resumed"] and "data_url" not in resumed["references"][1]
+
+    r0 = c.get(f"/api/runner/jobs/{job['id']}/references/0").json()
+    r1 = c.get(f"/api/runner/jobs/{job['id']}/references/1").json()
+    assert r0["data_url"].startswith("data:image/jpeg;base64,")
+    assert base64.b64decode(r0["data_url"].split(",", 1)[1]) == JPG
+    assert base64.b64decode(r1["data_url"].split(",", 1)[1]) == PNG
+
+
+def test_local_path_whitelist_and_magic_validation(client, monkeypatch):
+    import gemini_bridge.server as server
+
+    c, tmp = client
+    job = _queue_one(c, tmp)
+
+    # 非图片内容伪装成 data_url 应被拒
+    fake_html = b"<html><body>Sign in to Google</body></html>" * 80
+    r = c.post("/api/runner/complete", json={"job_id": job["id"], "images": [{"data_url": data_url(fake_html)}]})
+    assert r.status_code == 400
+
+    # 非图片内容的 local_path 应被拒，且不得删除原文件
+    fake_png = tmp / "not_really_image.png"
+    fake_png.write_bytes(fake_html)
+    r = c.post("/api/runner/complete", json={"job_id": job["id"], "images": [{"local_path": str(fake_png)}]})
+    assert r.status_code == 400 and fake_png.exists()
+
+    # 不在允许目录内的 local_path 应被拒，且不得删除原文件
+    outside = Path.cwd() / "tests" / "_tmp_outside_guard.png"
+    outside.write_bytes(PNG)
+    try:
+        r = c.post("/api/runner/complete", json={"job_id": job["id"], "images": [{"local_path": str(outside)}]})
+        assert r.status_code == 400 and outside.exists()
+    finally:
+        outside.unlink(missing_ok=True)
+
+    # URL 兜底返回 HTML 登录页时应被拒，不得存成 .png
+    class FakeResp:
+        headers = {"Content-Type": "text/html; charset=utf-8"}
+
+        def read(self, _n=-1):
+            return fake_html
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            return False
+
+    monkeypatch.setattr(server, "urlopen", lambda req, timeout=30: FakeResp())
+    r = c.post("/api/runner/complete", json={"job_id": job["id"], "images": [{"url": "https://example.com/login"}]})
+    assert r.status_code == 400
+
+
+def test_jpeg_image_size_with_fill_bytes_and_rst():
+    import struct
+    import gemini_bridge.server as server
+
+    # SOI + APP0 + 填充 0xFF + RST0(无长度) + SOF0(1920x1080) + EOI
+    sof0 = b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, 1080, 1920, 1) + b"\x01\x11\x00"
+    raw = b"\xff\xd8\xff\xe0\x00\x04\x00\x00\xff\xff\xd0\xff\xff" + sof0 + b"\xff\xd9"
+    assert server.image_size(raw) == "1920×1080"
+
+
+def test_lock_timeout_respects_max_attempts(client):
+    import gemini_bridge.server as server
+
+    c, _ = client
+    job = c.post("/api/jobs", json={"prompt": "x", "max_attempts": 2, "timeout_sec": 30}).json()
+
+    t1 = c.get("/api/runner/next").json()
+    assert t1["attempt"] == 1
+    server.store.get(job["id"]).started_at = time.time() - 9999
+
+    t2 = c.get("/api/runner/next").json()
+    assert t2["has_task"] and t2["attempt"] == 2
+    server.store.get(job["id"]).started_at = time.time() - 9999
+
+    t3 = c.get("/api/runner/next").json()
+    assert not t3["has_task"]
+    final = c.get(f"/api/jobs/{job['id']}").json()
+    assert final["status"] == "failed" and final["error_code"] == "lock_timeout"
+
+
+def test_stale_complete_and_fail_ignored_when_not_running(client):
+    c, tmp = client
+    job = _queue_one(c, tmp)
+    r1 = c.post("/api/runner/fail", json={"job_id": job["id"], "error": "手动退回", "code": "manual", "retryable": True}).json()
+    assert r1["job_status"] == "queued"
+
+    # 任务已回到 queued，迟到的 fail/complete 必须被忽略
+    r2 = c.post("/api/runner/fail", json={"job_id": job["id"], "error": "迟到报错", "code": "timeout"}).json()
+    assert r2["ignored"] is True and c.get(f"/api/jobs/{job['id']}").json()["attempts"] == 1
+
+    r3 = c.post("/api/runner/complete", json={"job_id": job["id"], "images": [{"data_url": data_url(PNG)}]}).json()
+    assert r3["ignored"] is True and c.get(f"/api/jobs/{job['id']}").json()["status"] == "queued"
+
+
+def test_missing_reference_skips_to_next_job(client):
+    c, tmp = client
+    ref = tmp / "vanish.jpg"
+    ref.write_bytes(JPG)
+    j1 = c.post("/api/jobs", json={"prompt": "first", "reference_images": [str(ref)]}).json()
+    j2 = c.post("/api/jobs", json={"prompt": "second"}).json()
+    ref.unlink()
+
+    nxt = c.get("/api/runner/next").json()
+    assert nxt["has_task"] and nxt["job_id"] == j2["id"]
+    failed = c.get(f"/api/jobs/{j1['id']}").json()
+    assert failed["status"] == "failed" and failed["error_code"] == "reference_missing" and failed["finished_at"] > 0
+
+
+def test_batch_ids_filter_and_client_lightweight_wait(client):
+    from gemini_bridge.client import GeminiBridgeClient
+
+    c, tmp = client
+    j1 = c.post("/api/jobs", json={"prompt": "one"}).json()
+    j2 = c.post("/api/jobs", json={"prompt": "two"}).json()
+    j3 = c.post("/api/jobs", json={"prompt": "three"}).json()
+
+    filtered = c.get("/api/jobs", params={"ids": f"{j1['id']},{j3['id']}"}).json()
+    assert {j["id"] for j in filtered} == {j1["id"], j3["id"]}
+
+    # submit_many 不应原地修改入参字典
+    raw_jobs = [{"prompt": "hello"}]
+    cli = GeminiBridgeClient()
+    called = []
+    cli._req = lambda method, path, **kw: (called.append((method, path, kw)), [])[1]
+    cli.submit_many(raw_jobs)
+    assert raw_jobs == [{"prompt": "hello"}]
+    assert called[0][2]["json"] == [{"prompt": "hello", "reference_images": []}]
+
+    # wait() 对已终态任务跳过重复轮询，多任务合并 ids 查询
+    polls = []
+    states = {
+        j1["id"]: [{"id": j1["id"], "status": "done"}],
+        j2["id"]: [{"id": j2["id"], "status": "running"}, {"id": j2["id"], "status": "done"}],
+    }
+
+    def fake_req(method, path, **kw):
+        polls.append((path, kw.get("params")))
+        if path == "/api/jobs":
+            req_ids = kw["params"]["ids"].split(",")
+            return [states[i].pop(0) if len(states[i]) > 1 else states[i][0] for i in req_ids]
+        jid = path.rsplit("/", 1)[-1]
+        return states[jid].pop(0) if len(states[jid]) > 1 else states[jid][0]
+
+    cli._req = fake_req
+    result = cli.wait([j1["id"], j2["id"]], poll=0)
+    assert [r["id"] for r in result] == [j1["id"], j2["id"]]
+    # 第 1 轮合并查 2 个 ID，第 2 轮只查未完成的 j2
+    assert polls[0] == ("/api/jobs", {"ids": f"{j1['id']},{j2['id']}"})
+    assert polls[1] == (f"/api/jobs/{j2['id']}", None)
+
+
+def test_workspace_prune_keeps_active_and_outputs(client):
+    import gemini_bridge.server as server
+
+    c, tmp = client
+    old_done = _queue_one(c, tmp)
+    c.post("/api/runner/complete", json={"job_id": old_done["id"], "images": [{"data_url": data_url(PNG)}]})
+    recent_done = _queue_one(c, tmp)
+    c.post("/api/runner/complete", json={"job_id": recent_done["id"], "images": [{"data_url": data_url(PNG)}]})
+    queued = c.post("/api/jobs", json={"prompt": "still queued"}).json()
+
+    old_ts = time.time() - 45 * 86400
+    server.store.get(old_done["id"]).finished_at = old_ts
+    server.store.save(server.store.get(old_done["id"]))
+    server.store.get(queued["id"]).created_at = old_ts
+    server.store.save(server.store.get(queued["id"]))
+
+    # 旧日志、旧诊断、latest.json 与旧失败现场
+    server.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    old_log = server.LOG_DIR / "runner-20200101.log"
+    old_log.write_text("old", encoding="utf-8")
+    os.utime(old_log, (old_ts, old_ts))
+
+    server.DIAG_DIR.mkdir(parents=True, exist_ok=True)
+    old_diag = server.DIAG_DIR / "diag-20200101.json"
+    latest_diag = server.DIAG_DIR / "latest.json"
+    old_diag.write_text("{}", encoding="utf-8")
+    latest_diag.write_text("{}", encoding="utf-8")
+    os.utime(old_diag, (old_ts, old_ts))
+    os.utime(latest_diag, (old_ts, old_ts))
+
+    res = c.post("/api/workspace/prune", json={"max_age_days": 30}).json()
+    assert res["removed"] == {"jobs": 1, "logs": 1, "diagnostics": 1, "failures": 0}
+    assert c.get(f"/api/jobs/{old_done['id']}").status_code == 404
+    assert c.get(f"/api/jobs/{recent_done['id']}").status_code == 200
+    assert c.get(f"/api/jobs/{queued['id']}").status_code == 200
+    assert not old_log.exists() and not old_diag.exists() and latest_diag.exists()
+    assert (tmp / "out" / f"{old_done['id']}.png").is_file()

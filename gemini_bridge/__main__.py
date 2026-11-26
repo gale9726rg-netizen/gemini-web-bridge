@@ -8,6 +8,7 @@
   status / list / retry <id> / cancel <id> / pause / resume
   diag                          查看插件最近一次「诊断」报告
   selectors [--init]            查看选择器覆盖；--init 生成可编辑的 selectors.json 模板
+  prune [--days 30]             清理工作区中旧的历史任务 JSON、日志、诊断与失败现场（不删输出图）
 """
 
 from __future__ import annotations
@@ -120,6 +121,8 @@ def main(argv=None) -> int:
     p = sub.add_parser("selectors", help="查看选择器覆盖")
     p.add_argument("--init", action="store_true", help="在工作区生成 selectors.json 模板")
     p.add_argument("--workspace", default="bridge_workspace")
+    p = sub.add_parser("prune", help="清理旧的历史任务 JSON、日志与失败现场（不删输出图）")
+    p.add_argument("--days", type=float, default=30.0, help="清理早于指定天数的记录（默认 30 天）")
 
     args = parser.parse_args(argv)
 
@@ -199,6 +202,8 @@ def main(argv=None) -> int:
                 print(f"  {mark}{check.get('label')}: {detail}")
         elif args.cmd == "selectors":
             _print(client.selectors())
+        elif args.cmd == "prune":
+            _print(client.prune(args.days))
         return 0
     except BridgeError as exc:
         print(f"[x] {exc}", file=sys.stderr)

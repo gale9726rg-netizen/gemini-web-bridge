@@ -54,6 +54,7 @@ python -m gemini_bridge import-txt D:/AIWorkSpace/Banner更新/gemini_workspace/
 python -m gemini_bridge status | list | retry <id> | cancel <id> | pause | resume
 python -m gemini_bridge diag                 # 最近一次诊断报告
 python -m gemini_bridge selectors [--init]   # 查看 / 生成选择器覆盖文件
+python -m gemini_bridge prune [--days 30]    # 清理旧历史任务 JSON、日志与现场（不删输出图）
 ```
 
 **任何语言（HTTP）**：`POST http://127.0.0.1:8765/api/jobs`，轮询 `GET /api/jobs/{id}` 直到 `status` 为 `done`，读 `result_paths`。
