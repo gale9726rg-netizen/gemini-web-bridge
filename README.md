@@ -1,12 +1,12 @@
 # Gemini Web Bridge
 
-通用的「浏览器插件自动操控 Gemini 网页端生图」小工具。
-任何工作流只管提交 **提示词**（参考图可选，0 张或多张都行），拿回 **图片文件路径**。
-图片按 Gemini 给的原图原样保存，不裁切、不转码、不限尺寸；尺寸和比例写在提示词里由 Gemini 决定。
+通用的「浏览器插件自动操控 **Gemini（默认） / ChatGPT** 网页端生图」小工具。
+任何工作流只管提交 **提示词**（参考图可选，0 张或多张都行；默认走 Gemini，需要时传 `provider="chatgpt"` 切到 ChatGPT），拿回 **图片文件路径**。
+图片按原图原样保存，不裁切、不转码、不限尺寸；尺寸和比例写在提示词里由模型决定。
 
 ```
-你的工作流 ──HTTP/Python──▶ 本地桥接服务 ◀──轮询── Chrome 插件 ──操控──▶ gemini.google.com
-   (submit / wait)          (任务队列+存图)         (临时对话/传图/写提示词/抓图)
+你的工作流 ──HTTP/Python──▶ 本地桥接服务 ◀──轮询── Chrome 插件 ──操控──▶ gemini.google.com（默认）
+   (submit / wait)          (任务队列+存图)         (各站点按 provider 领任务)  └─ chatgpt.com（可选）
 ```
 
 ## 1. 安装（一次）
@@ -23,15 +23,17 @@ Chrome（或 Ego 等 Chromium 浏览器）→ 扩展程序 → 开启开发者�
 ## 2. 每次使用
 
 ```powershell
-.\start.ps1 -Open          # 启动服务并打开 https://gemini.google.com/app?bridge=1
+.\start.ps1 -Open                       # 默认启动服务并打开 Gemini (https://gemini.google.com/app?bridge=1)
+.\start.ps1 -Open -Provider chatgpt     # 打开 ChatGPT 临时对话页 (https://chatgpt.com/?temporary-chat=true&bridge=1)
+.\start.ps1 -Open -Provider both        # 同时打开 Gemini 和 ChatGPT 两个标签页，各自领对应任务
 ```
 
-Gemini 页面右下角出现「Gemini Web Bridge」面板：点 **开始**（或带 `?bridge=1` 打开、或勾「自动」）。
+页面右下角出现「Gemini Web Bridge」或「ChatGPT Web Bridge」面板：点 **开始**（或带 `?bridge=1` 打开、或勾「自动」）。
 插件空闲时每 5 秒问一次队列，有任务就自动执行，页面可以一直开着。
 
-**第一次用 / Gemini 改版后，先点面板上的「诊断」**：逐项检查输入框、新对话、临时对话、上传、生成图、下载按钮能否定位，
-结果显示在面板里，同时存到 `bridge_workspace/diagnostics/` 并复制到剪贴板。建议先在 Gemini 里手动生成一张图再点诊断，这样生成图和下载按钮也能一起检测。
-命令行查看：`python -m gemini_bridge diag`。
+**第一次用 / 页面改版后，先点面板上的「诊断」**：逐项检查输入框、新对话、临时对话、上传、生成图、下载按钮能否定位，
+结果显示在面板里，同时存到 `bridge_workspace/diagnostics/` 并复制到剪贴板。建议先在页面里手动生成一张图再点诊断，这样生成图和下载按钮也能一起检测。
+命令行查看：`python -m gemini_bridge diag [--provider chatgpt]`。
 
 ## 3. 从工作流里调用
 
@@ -39,22 +41,24 @@ Gemini 页面右下角出现「Gemini Web Bridge」面板：点 **开始**（或
 ```python
 from gemini_bridge import GeminiBridgeClient
 bridge = GeminiBridgeClient()
-paths = bridge.generate("提示词…")                                    # 纯提示词
+paths = bridge.generate("提示词…")                                    # 默认走 Gemini
 paths = bridge.generate("提示词…", reference_images=["D:/refs/a.jpg"],  # 带参考图
                         output_dir="D:/out", output_name="a_hero")
+paths = bridge.generate("提示词…", provider="chatgpt", output_dir="D:/out")  # 显式指定走 ChatGPT
 ```
 批量：`bridge.submit_many([...])` 之后 `bridge.wait(ids)`。
 
 **命令行**
 ```powershell
-python -m gemini_bridge gen "提示词或 prompt.txt" -o D:/out -n a_hero
-python -m gemini_bridge gen "提示词" -r D:/refs/a.jpg -r D:/refs/b.jpg -o D:/out   # 参考图可选、可多张
+python -m gemini_bridge gen "提示词或 prompt.txt" -o D:/out -n a_hero                # 默认 Gemini
+python -m gemini_bridge gen "提示词" -p chatgpt -o D:/out -n a_hero                  # 指定 ChatGPT
+python -m gemini_bridge gen "提示词" -r D:/refs/a.jpg -r D:/refs/b.jpg -o D:/out     # 参考图可选、可多张
 python -m gemini_bridge batch jobs.json --wait
 python -m gemini_bridge import-txt D:/AIWorkSpace/Banner更新/gemini_workspace/tableware/ready   # 兼容旧 .txt 任务
 python -m gemini_bridge status | list | retry <id> | cancel <id> | pause | resume
-python -m gemini_bridge diag                 # 最近一次诊断报告
-python -m gemini_bridge selectors [--init]   # 查看 / 生成选择器覆盖文件
-python -m gemini_bridge prune [--days 30]    # 清理旧历史任务 JSON、日志与现场（不删输出图）
+python -m gemini_bridge diag [-p chatgpt]                 # 最近一次诊断报告
+python -m gemini_bridge selectors [--init] [-p chatgpt]   # 查看 / 生成选择器覆盖文件
+python -m gemini_bridge prune [--days 30]                 # 清理旧历史任务 JSON、日志与现场（不删输出图）
 ```
 
 **任何语言（HTTP）**：`POST http://127.0.0.1:8765/api/jobs`，轮询 `GET /api/jobs/{id}` 直到 `status` 为 `done`，读 `result_paths`。
@@ -64,6 +68,7 @@ python -m gemini_bridge prune [--days 30]    # 清理旧历史任务 JSON、日�
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | prompt | 必填 | 提示词（换行会自动压成一行再写入） |
+| provider | `"gemini"` | 生图站点：`"gemini"`（默认）或 `"chatgpt"`；两个站点状态、限额暂停、选择器互不干扰 |
 | reference_images | [] | 可选。本地图片路径，可多张，单张 ≤15MB；为空就是纯提示词生图 |
 | output_dir / output_name | 工作区 outputs / 任务 id | 结果位置；扩展名按图片实际格式；多图时追加 `_2`、`_3` |
 | temporary_chat | true | 每个任务开新的临时对话 |
@@ -110,6 +115,7 @@ python -m pytest -q tests      # 不需要浏览器，模拟插件跑完整流�
 
 ## 更新记录
 
+- **0.4.0**：支持多站点适配（默认仍为 **Gemini**，新增可选 **ChatGPT** `provider="chatgpt"`）：扩展拆分为通用执行引擎 + 站点适配器（`providers/gemini.js`、`providers/chatgpt.js`），按站点隔离队列领取、限额暂停、选择器热更新（`selectors.chatgpt.json`）、日志与诊断；ChatGPT 适配渐进式高清图等待、ProseMirror 输入、自动开启「创建图片」工具及 Cloudflare/登录验证自动暂停保护。
 - **0.3.3**：临时对话改为「先到空白新对话页 → 等临时对话按钮 → 点里面的 button（不再误点外层 div）」，点新对话没变空白或按钮没出现时整页跳到 `/app` 重来（最多 3 次）；点临时对话前记下 `temp_clicked`，刷新后不会重复点。官方下载取图：blob 地址会被 Gemini 立刻作废，改为让 Chrome 下载落盘，本地服务按路径读取并删除临时文件；保存日志附带宽高与大小。
 - **0.3.2**：每个任务独立临时对话不怕整页刷新：面板日志和未上传日志存在标签页 sessionStorage，刷新后自动接上；开对话前把任务记下，刷新后凭 `/api/runner/resume/{id}` 续做同一个任务（不重新领、不等锁超时）；若在出图阶段意外刷新，任务以 `interrupted` 退回队列且不计失败次数。
 

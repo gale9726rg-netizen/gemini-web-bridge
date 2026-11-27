@@ -59,11 +59,12 @@ class GeminiBridgeClient:
     def health(self) -> Dict[str, Any]:
         return self._req("GET", "/api/health")
 
-    def status(self) -> Dict[str, Any]:
-        return self._req("GET", "/api/status")
+    def status(self, provider: Optional[str] = None) -> Dict[str, Any]:
+        params = {"provider": provider} if provider else None
+        return self._req("GET", "/api/status", params=params)
 
     def submit(self, prompt: str, reference_images: Iterable[str | Path] = (), **options: Any) -> Dict[str, Any]:
-        """只入队，立即返回任务（含 id）。options 见 README 的任务字段。"""
+        """只入队，立即返回任务（含 id）。options 见 README 的任务字段（provider 默认 gemini，可选 chatgpt）。"""
         body = {"prompt": prompt, "reference_images": [str(Path(p).resolve()) for p in reference_images], **options}
         return self._req("POST", "/api/jobs", json=body)
 
@@ -77,12 +78,20 @@ class GeminiBridgeClient:
     def get(self, job_id: str) -> Dict[str, Any]:
         return self._req("GET", f"/api/jobs/{job_id}")
 
-    def list(self, status: Optional[str] = None, tag: Optional[str] = None, ids: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
+    def list(
+        self,
+        status: Optional[str] = None,
+        tag: Optional[str] = None,
+        ids: Optional[Iterable[str]] = None,
+        provider: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         params: Dict[str, str] = {}
         if status:
             params["status"] = status
         if tag:
             params["tag"] = tag
+        if provider:
+            params["provider"] = provider
         if ids is not None:
             id_list = list(ids)
             if not id_list:
@@ -96,14 +105,18 @@ class GeminiBridgeClient:
     def cancel(self, job_id: str) -> Dict[str, Any]:
         return self._req("POST", f"/api/jobs/{job_id}/cancel")
 
-    def selectors(self) -> Dict[str, Any]:
-        return self._req("GET", "/api/selectors")
+    def selectors(self, provider: str = "gemini") -> Dict[str, Any]:
+        return self._req("GET", "/api/selectors", params={"provider": provider})
 
-    def latest_diagnostics(self) -> Dict[str, Any]:
-        return self._req("GET", "/api/diagnostics/latest")
+    def latest_diagnostics(self, provider: Optional[str] = None) -> Dict[str, Any]:
+        params = {"provider": provider} if provider else None
+        return self._req("GET", "/api/diagnostics/latest", params=params)
 
-    def pause(self, paused: bool = True, reason: str = "手动暂停") -> Dict[str, Any]:
-        return self._req("POST", "/api/runner/pause", json={"paused": paused, "reason": reason})
+    def pause(self, paused: bool = True, reason: str = "手动暂停", provider: Optional[str] = None) -> Dict[str, Any]:
+        body: Dict[str, Any] = {"paused": paused, "reason": reason}
+        if provider:
+            body["provider"] = provider
+        return self._req("POST", "/api/runner/pause", json=body)
 
     def prune(self, max_age_days: float = 30.0) -> Dict[str, Any]:
         return self._req("POST", "/api/workspace/prune", json={"max_age_days": max_age_days})

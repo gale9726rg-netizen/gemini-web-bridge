@@ -1,0 +1,147 @@
+// Gemini (gemini.google.com) 站点适配器（默认站点）。
+window.GWB_PROVIDER = {
+  id: "gemini",
+  title: "Gemini Web Bridge",
+  referrer: "https://gemini.google.com/",
+  postJobDelayMs: 2000,
+  chatScopeSelector: "model-response, user-query, #gwb-hud",
+  userMessageSelector: "user-query",
+  requireIdleBeforeImage: false,
+  imageStableMs: 2500,
+
+  homeUrl() {
+    const m = location.pathname.match(/^(\/u\/\d+)\//);
+    return `${location.origin}${m ? m[1] : ""}/app`;
+  },
+
+  isBlankChat(ctx) {
+    return !ctx.responses().length && !/\/app\/[0-9a-z_-]{6,}/i.test(location.pathname);
+  },
+
+  tempButton(ctx) {
+    return ctx.q(ctx.S.tempChat, document, ctx.outsideChat) || ctx.byText(ctx.S.tempChatText, document, ctx.outsideChat);
+  },
+
+  tempState(ctx) {
+    const btn = this.tempButton(ctx);
+    const holder = btn && btn.closest("[data-test-id*='temp-chat']");
+    const els = [btn, holder].filter(Boolean);
+    const on = els.some((el) =>
+      el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-checked") === "true" ||
+      /(^|\s)(active|selected|checked|is-on|toggled)(\s|$)/i.test(typeof el.className === "string" ? el.className : "") ||
+      /关闭临时|退出临时|结束临时|turn off temporary|exit temporary|leave temporary/i.test(`${el.getAttribute("aria-label") || ""} ${el.getAttribute("mattooltip") || ""}`));
+    const active = on || /temp/i.test(location.search + location.hash) || ctx.S.tempActiveText.test(document.body.innerText.slice(0, 20000));
+    return { active, detail: `按钮 ${btn ? ctx.describe(btn) : "无"}${holder && holder !== btn ? ` 容器 ${ctx.describe(holder)}` : ""}，地址 ${location.pathname}${location.search}` };
+  },
+
+  tempActive(ctx) {
+    return this.tempState(ctx).active;
+  },
+
+  async reloadToHome(job, tries, why, signal, ctx) {
+    ctx.checkAborted(signal);
+    ctx.log(`${why}，整页打开新对话页（第 ${tries} 次）`);
+    ctx.setPending({ job_id: job.job_id, label: job.label, phase: "opening", tries });
+    await ctx.flushLogs();
+    location.assign(this.homeUrl());
+    await ctx.sleep(60000, signal);
+  },
+
+  async openFreshChat(job, tries, signal, ctx) {
+    if (!this.isBlankChat(ctx)) {
+      const btn = ctx.q(ctx.S.newChat, document, ctx.outsideChat) || ctx.byText(ctx.S.newChatText, document, ctx.outsideChat);
+      if (btn) {
+        ctx.log("点击「发起新对话」");
+        await ctx.flushLogs();
+        ctx.realClick(btn);
+        await ctx.waitFor(() => this.isBlankChat(ctx), 6000, 300, signal);
+      }
+      if (!this.isBlankChat(ctx)) {
+        if (tries < 3) return this.reloadToHome(job, tries + 1, btn ? "点了新对话但页面没变空白" : "没找到「发起新对话」按钮", signal, ctx);
+        ctx.log("⚠ 打不开新对话，继续在当前对话中执行");
+      }
+    }
+    if (!job.temporary_chat) return;
+    if (this.tempActive(ctx)) { ctx.log("已在临时对话中"); return; }
+    // 临时对话按钮比输入框晚渲染，最多等 12 秒
+    const tbtn = await ctx.waitFor(() => this.tempButton(ctx), 12000, 300, signal);
+    if (!tbtn) {
+      if (tries < 3) return this.reloadToHome(job, tries + 1, "新对话页没出现「临时对话」按钮", signal, ctx);
+      const msg = "没找到「临时对话」按钮";
+      if (ctx.cfg.strictTemporary) throw Object.assign(new Error(msg), { code: "temporary_chat", retryable: false });
+      ctx.log(`⚠ ${msg}，改用普通新对话`);
+      return;
+    }
+    ctx.log(`点击「临时对话」${ctx.describe(tbtn)}（页面可能整页刷新，刷新后自动续做）`);
+    ctx.setPending({ job_id: job.job_id, label: job.label, phase: "temp_clicked", tries });
+    await ctx.flushLogs();
+    ctx.realClick(tbtn);
+    const ok = await ctx.waitFor(() => this.tempActive(ctx), 5000, 300, signal);
+    ctx.log(ok ? "已开启临时对话（页面未刷新）" : `点了临时对话，状态未确认：${this.tempState(ctx).detail}`);
+  },
+
+  async prepareBeforeSend() {},
+
+  writePrompt(ed, text, ctx) {
+    ed.focus();
+    if (ed instanceof HTMLTextAreaElement) {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(ed, text);
+      ed.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+    } else {
+      document.execCommand("selectAll", false, null);
+      document.execCommand("delete", false, null);
+      const ok = document.execCommand("insertText", false, text);
+      if (!ok || ctx.norm(ed.innerText).length < text.length * 0.8) {
+        const p = document.createElement("p");
+        p.textContent = text;
+        ed.replaceChildren(p);
+        ed.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      }
+    }
+    return ctx.norm(ed.value ?? ed.innerText);
+  },
+
+  isGenerating(ctx) {
+    return !!ctx.q(ctx.S.stopButton);
+  },
+
+  isImageBusy() {
+    return false;
+  },
+
+  checkChallenge() {
+    return null;
+  },
+
+  upgradeUrl(src) {
+    // googleusercontent 图片地址末尾的 =s1024-xxx / =w800-h600 之类是缩放参数，换成 =s0 取原尺寸
+    return /googleusercontent\.com/.test(src) ? src.replace(/=[swh]\d+[^/?#]*$/, "=s0") : src;
+  },
+
+  grabAttempts(img, src, ctx) {
+    const attempts = [];
+    if (src.startsWith("blob:")) {
+      // 页面上的 blob 是预览图（如 1126×928），完整尺寸要走官方下载按钮
+      attempts.push(["官方下载按钮", () => ctx.grabViaDownloadButton(img)]);
+      attempts.push(["页面 blob（预览尺寸）", async () => ({ dataUrl: await ctx.blobToDataUrl(src) })]);
+    } else {
+      const big = this.upgradeUrl(src);
+      if (big !== src) attempts.push(["原尺寸 =s0", () => ctx.fetchViaBg(big)]);
+      attempts.push(["官方下载按钮", () => ctx.grabViaDownloadButton(img)]);
+      attempts.push(["页面显示图", () => ctx.fetchViaBg(src)]);
+    }
+    return attempts;
+  },
+
+  diagnoseExtras(r, add, ctx) {
+    const nc = ctx.probe(ctx.S.newChat, document, ctx.outsideChat);
+    const ncText = !nc.ok && ctx.byText(ctx.S.newChatText, document, ctx.outsideChat);
+    add("newChat", "新对话按钮", nc.ok ? nc : ncText ? { ok: true, element: ctx.describe(ncText), note: "文字匹配" } : { ok: false }, true);
+    const tc = ctx.probe(ctx.S.tempChat, document, ctx.outsideChat);
+    const tcText = !tc.ok && ctx.byText(ctx.S.tempChatText, document, ctx.outsideChat);
+    const inChat = ctx.responses().length > 0;
+    add("tempChat", "临时对话按钮", tc.ok ? tc : tcText ? { ok: true, element: ctx.describe(tcText), note: "文字匹配" }
+      : { ok: false, note: inChat ? "当前在对话页，该按钮只在空白新对话页出现；点「新对话」后再诊断一次" : "空白新对话页上也没找到" }, !inChat);
+    add("tempActive", "当前是否临时对话", { ok: this.tempActive(ctx), note: this.tempActive(ctx) ? "是" : "否（仅提示）" }, false);
+  }
+};

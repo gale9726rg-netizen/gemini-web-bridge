@@ -419,3 +419,74 @@ def test_workspace_prune_keeps_active_and_outputs(client):
     assert c.get(f"/api/jobs/{queued['id']}").status_code == 200
     assert not old_log.exists() and not old_diag.exists() and latest_diag.exists()
     assert (tmp / "out" / f"{old_done['id']}.png").is_file()
+
+
+def test_multi_provider_isolation_default_gemini_and_chatgpt(client):
+    c, tmp = client
+    g_job = c.post("/api/jobs", json={"prompt": "gemini default", "output_dir": str(tmp / "out")}).json()
+    c_job = c.post("/api/jobs", json={"prompt": "chatgpt image", "provider": "chatgpt", "output_dir": str(tmp / "out")}).json()
+    assert g_job["provider"] == "gemini" and c_job["provider"] == "chatgpt"
+
+    # 非法 provider 被拒绝
+    assert c.post("/api/jobs", json={"prompt": "x", "provider": "unknown"}).status_code == 422
+
+    # 按 provider 筛选列表
+    assert [j["id"] for j in c.get("/api/jobs", params={"provider": "chatgpt"}).json()] == [c_job["id"]]
+    assert [j["id"] for j in c.get("/api/jobs", params={"provider": "gemini"}).json()] == [g_job["id"]]
+
+    # ChatGPT 执行器只领取 chatgpt 任务，不会抢走默认 gemini 任务
+    ct = c.get("/api/runner/next", params={"provider": "chatgpt"}).json()
+    assert ct["has_task"] and ct["job_id"] == c_job["id"] and ct["provider"] == "chatgpt"
+    assert c.get("/api/runner/next", params={"provider": "chatgpt"}).json()["has_task"] is False
+
+    # Gemini 执行器（默认）领取 gemini 任务
+    gt = c.get("/api/runner/next").json()
+    assert gt["has_task"] and gt["job_id"] == g_job["id"] and gt["provider"] == "gemini"
+
+    # 不能跨站点 resume
+    assert c.get(f"/api/runner/resume/{g_job['id']}", params={"provider": "chatgpt"}).json()["has_task"] is False
+    assert c.get(f"/api/runner/resume/{c_job['id']}", params={"provider": "chatgpt"}).json()["resumed"] is True
+
+
+def test_provider_pause_and_challenge_isolation(client):
+    c, _ = client
+    g_job = c.post("/api/jobs", json={"prompt": "g"}).json()
+    c_job = c.post("/api/jobs", json={"prompt": "c", "provider": "chatgpt", "max_attempts": 1}).json()
+
+    c.get("/api/runner/next", params={"provider": "chatgpt"})
+    # ChatGPT 触发人机验证：退回队列且不扣次数，只暂停 chatgpt
+    r = c.post("/api/runner/fail", json={"job_id": c_job["id"], "error": "Cloudflare challenge", "code": "challenge"}).json()
+    assert r["job_status"] == "queued" and r["paused"] is True
+    assert c.get(f"/api/jobs/{c_job['id']}").json()["attempts"] == 0
+    assert c.get("/api/status", params={"provider": "chatgpt"}).json()["paused"] is True
+    assert c.get("/api/status", params={"provider": "gemini"}).json()["paused"] is False
+
+    # Gemini 仍可正常领取任务，不受 ChatGPT 暂停影响
+    gt = c.get("/api/runner/next", params={"provider": "gemini"}).json()
+    assert gt["has_task"] and gt["job_id"] == g_job["id"]
+
+    # 仅恢复 ChatGPT
+    c.post("/api/runner/pause", json={"paused": False, "provider": "chatgpt"})
+    ct = c.get("/api/runner/next", params={"provider": "chatgpt"}).json()
+    assert ct["has_task"] and ct["job_id"] == c_job["id"]
+
+
+def test_provider_selectors_logs_and_diagnostics_isolated(client):
+    c, tmp = client
+    # 选择器覆盖与默认文件按站点隔离
+    c.post("/api/runner/selectors/defaults", params={"provider": "chatgpt"}, json={"editor": ["#prompt-textarea"]})
+    assert (tmp / "ws" / "selectors.chatgpt.default.json").is_file()
+    (tmp / "ws" / "selectors.chatgpt.json").write_text(json.dumps({"editor": ["div.custom-gpt"]}), encoding="utf-8")
+    assert c.get("/api/selectors", params={"provider": "chatgpt"}).json()["overrides"] == {"editor": ["div.custom-gpt"]}
+    assert c.get("/api/selectors", params={"provider": "gemini"}).json()["overrides"] == {}
+
+    # 日志分文件落盘
+    c_log = Path(c.post("/api/runner/log", json={"lines": ["[1] gpt"], "provider": "chatgpt"}).json()["path"])
+    g_log = Path(c.post("/api/runner/log", json={"lines": ["[1] gem"]}).json()["path"])
+    assert "runner-chatgpt-" in c_log.name and "runner-chatgpt-" not in g_log.name
+
+    # 诊断报告按站点独立读取
+    c.post("/api/runner/diagnostics", json={"provider": "gemini", "summary": "gemini ok", "checks": {}})
+    c.post("/api/runner/diagnostics", json={"provider": "chatgpt", "summary": "chatgpt ok", "checks": {}})
+    assert c.get("/api/diagnostics/latest", params={"provider": "gemini"}).json()["summary"] == "gemini ok"
+    assert c.get("/api/diagnostics/latest", params={"provider": "chatgpt"}).json()["summary"] == "chatgpt ok"

@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from urllib.request import Request, urlopen
 
 from fastapi import FastAPI, HTTPException
@@ -27,7 +27,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from . import __version__
-from .store import CANCELLED, DONE, FAILED, FINAL_STATES, QUEUED, RUNNING, Job, JobStore
+from .store import (
+    CANCELLED,
+    DEFAULT_PROVIDER,
+    DONE,
+    FAILED,
+    FINAL_STATES,
+    QUEUED,
+    RUNNING,
+    SUPPORTED_PROVIDERS,
+    Job,
+    JobStore,
+)
+
+ProviderName = Literal["gemini", "chatgpt"]
 
 WORKSPACE = Path(os.environ.get("GEMINI_BRIDGE_WORKSPACE", Path.cwd() / "bridge_workspace")).resolve()
 LOCK_TIMEOUT = float(os.environ.get("GEMINI_BRIDGE_LOCK_TIMEOUT", "300"))
@@ -43,16 +56,51 @@ DIAG_DIR = WORKSPACE / "diagnostics"
 FAIL_DIR = WORKSPACE / "failures"
 MAX_QUOTA_PAUSE = 48 * 3600
 log_lock = threading.Lock()
-runner_state: Dict[str, Any] = {"paused_until": 0.0, "pause_reason": "", "manual_pause": False, "last_seen": 0.0, "last_log": ""}
+PROVIDER_REFERERS = {
+    "gemini": "https://gemini.google.com/",
+    "chatgpt": "https://chatgpt.com/",
+}
+
+
+def _new_runner_state() -> Dict[str, Any]:
+    return {"paused_until": 0.0, "pause_reason": "", "manual_pause": False, "last_seen": 0.0, "last_log": ""}
+
+
+runner_states: Dict[str, Dict[str, Any]] = {p: _new_runner_state() for p in SUPPORTED_PROVIDERS}
+# 兼容旧引用：默认指向 gemini 的执行器状态
+runner_state = runner_states[DEFAULT_PROVIDER]
 
 app = FastAPI(title="Gemini Web Bridge", version=__version__)
 # 插件通过 background 代理请求，一般不需要 CORS；保留以便调试页面直接访问
-app.add_middleware(CORSMiddleware, allow_origins=["https://gemini.google.com"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://gemini.google.com", "https://chatgpt.com"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def _norm_provider(provider: Optional[str]) -> str:
+    value = (provider or DEFAULT_PROVIDER).strip().lower()
+    if value not in SUPPORTED_PROVIDERS:
+        raise HTTPException(400, f"不支持的 provider: {provider}（可选: {', '.join(SUPPORTED_PROVIDERS)}）")
+    return value
+
+
+def _selectors_file_for(provider: str) -> Path:
+    provider = _norm_provider(provider)
+    return SELECTORS_FILE if provider == DEFAULT_PROVIDER else WORKSPACE / f"selectors.{provider}.json"
+
+
+def _defaults_selectors_file_for(provider: str) -> Path:
+    provider = _norm_provider(provider)
+    return WORKSPACE / ("selectors.default.json" if provider == DEFAULT_PROVIDER else f"selectors.{provider}.default.json")
 
 
 # ---------------------------------------------------------------- 模型
 class JobIn(BaseModel):
     prompt: str = Field(..., min_length=1)
+    provider: ProviderName = DEFAULT_PROVIDER
     reference_images: List[str] = Field(default_factory=list)
     output_dir: str = ""
     output_name: str = ""
@@ -80,7 +128,7 @@ class CompleteIn(BaseModel):
 class FailIn(BaseModel):
     job_id: str
     error: str
-    code: str = "error"          # quota / no_image / refused / upload / editor / send / timeout / error
+    code: str = "error"          # quota / challenge / no_image / refused / upload / editor / send / timeout / error
     retryable: bool = True
     pause_sec: Optional[float] = None
     pause_until: Optional[float] = None   # 插件从限额提示里读出的恢复时间（epoch 秒）
@@ -91,11 +139,13 @@ class FailIn(BaseModel):
 class LogIn(BaseModel):
     lines: List[str]
     version: str = ""
+    provider: ProviderName = DEFAULT_PROVIDER
 
 
 class PauseIn(BaseModel):
     paused: bool
     reason: str = "手动暂停"
+    provider: Optional[ProviderName] = None
 
 
 class PruneIn(BaseModel):
@@ -220,7 +270,7 @@ def _validate_job(payload: JobIn) -> Job:
     return Job(**data)
 
 
-def _decode_image(item: ImageIn) -> bytes:
+def _decode_image(item: ImageIn, provider: str = DEFAULT_PROVIDER) -> bytes:
     max_bytes = int(MAX_RESULT_MB * 1024 * 1024)
     raw = (item.data_url or "").strip()
     if raw.startswith("data:image/") and "," in raw:
@@ -245,7 +295,8 @@ def _decode_image(item: ImageIn) -> bytes:
                     pass
                 return data
     if item.url and item.url.startswith("https://"):
-        request = Request(item.url, headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gemini.google.com/"})
+        referer = PROVIDER_REFERERS.get(provider, PROVIDER_REFERERS[DEFAULT_PROVIDER])
+        request = Request(item.url, headers={"User-Agent": "Mozilla/5.0", "Referer": referer})
         try:
             with urlopen(request, timeout=30) as response:  # noqa: S310
                 ctype = (response.headers.get("Content-Type") or "").lower()
@@ -281,14 +332,15 @@ def _prune_old_files(directory: Path, cutoff: float, skip: set[str] = frozenset(
 
 
 def prune_workspace(max_age_days: float = 30.0) -> Dict[str, int]:
-    """清理旧的已终态任务 JSON、日志、诊断报告与失败现场（不碰 outputs/ 和 latest.json）。"""
+    """清理旧的已终态任务 JSON、日志、诊断报告与失败现场（不碰 outputs/ 和 latest*.json）。"""
     if max_age_days <= 0:
         return {"jobs": 0, "logs": 0, "diagnostics": 0, "failures": 0}
     cutoff = time.time() - max_age_days * 86400
+    keep_diag = {"latest.json", *(f"latest.{p}.json" for p in SUPPORTED_PROVIDERS)}
     return {
         "jobs": store.prune(max_age_days),
         "logs": _prune_old_files(LOG_DIR, cutoff),
-        "diagnostics": _prune_old_files(DIAG_DIR, cutoff, skip={"latest.json"}),
+        "diagnostics": _prune_old_files(DIAG_DIR, cutoff, skip=keep_diag),
         "failures": _prune_old_files(FAIL_DIR, cutoff),
     }
 
@@ -297,46 +349,62 @@ if RETENTION_DAYS > 0:
     prune_workspace(RETENTION_DAYS)
 
 
-def _selectors_rev() -> str:
+def _selectors_rev(provider: str = DEFAULT_PROVIDER) -> str:
     try:
-        return str(SELECTORS_FILE.stat().st_mtime_ns)
+        return str(_selectors_file_for(provider).stat().st_mtime_ns)
     except OSError:
         return "0"
 
 
-def load_selector_overrides() -> Dict[str, Any]:
-    """bridge_workspace/selectors.json：覆盖插件里的默认选择器。以 _ 开头的键当注释忽略。"""
-    if not SELECTORS_FILE.is_file():
-        return {"rev": "0", "overrides": {}, "path": str(SELECTORS_FILE)}
+def load_selector_overrides(provider: str = DEFAULT_PROVIDER) -> Dict[str, Any]:
+    """bridge_workspace/selectors[.provider].json：覆盖插件里的默认选择器。以 _ 开头的键当注释忽略。"""
+    provider = _norm_provider(provider)
+    sel_file = _selectors_file_for(provider)
+    if not sel_file.is_file():
+        return {"rev": "0", "overrides": {}, "path": str(sel_file)}
     try:
-        raw = json.loads(SELECTORS_FILE.read_text(encoding="utf-8-sig"))
+        raw = json.loads(sel_file.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
             raise ValueError("顶层必须是 JSON 对象")
     except Exception as exc:  # noqa: BLE001
-        return {"rev": _selectors_rev(), "overrides": {}, "path": str(SELECTORS_FILE), "error": f"selectors.json 解析失败，已忽略: {exc}"}
+        return {"rev": _selectors_rev(provider), "overrides": {}, "path": str(sel_file), "error": f"{sel_file.name} 解析失败，已忽略: {exc}"}
     overrides = {k: v for k, v in raw.items() if not k.startswith("_") and isinstance(v, (list, str)) and v != []}
-    return {"rev": _selectors_rev(), "overrides": overrides, "path": str(SELECTORS_FILE)}
+    return {"rev": _selectors_rev(provider), "overrides": overrides, "path": str(sel_file)}
 
 
 def _stamp() -> str:
     return time.strftime("%Y%m%d-%H%M%S")
 
 
-def _status() -> Dict[str, Any]:
-    now = time.time()
-    with store.lock:
-        paused = runner_state["manual_pause"] or runner_state["paused_until"] > now
-        pause_reason = runner_state["pause_reason"] if paused else ""
-        paused_until = runner_state["paused_until"] if runner_state["paused_until"] > now else 0
-        last_seen = runner_state["last_seen"]
-        counts = store.counts()
+def _provider_status(provider: str, now: float) -> Dict[str, Any]:
+    st = runner_states[provider]
+    paused = st["manual_pause"] or st["paused_until"] > now
     return {
-        "counts": counts,
+        "counts": store.counts(provider),
         "paused": paused,
-        "pause_reason": pause_reason,
-        "paused_until": paused_until,
-        "runner_online": now - last_seen < 30,
-        "selectors_rev": _selectors_rev(),
+        "pause_reason": st["pause_reason"] if paused else "",
+        "paused_until": st["paused_until"] if st["paused_until"] > now else 0,
+        "runner_online": now - st["last_seen"] < 30,
+        "selectors_rev": _selectors_rev(provider),
+    }
+
+
+def _status(provider: Optional[str] = None) -> Dict[str, Any]:
+    now = time.time()
+    target = _norm_provider(provider) if provider else DEFAULT_PROVIDER
+    with store.lock:
+        providers = {p: _provider_status(p, now) for p in SUPPORTED_PROVIDERS}
+        total_counts = store.counts()
+    cur = providers[target]
+    return {
+        "provider": target,
+        "counts": cur["counts"] if provider else total_counts,
+        "paused": cur["paused"],
+        "pause_reason": cur["pause_reason"],
+        "paused_until": cur["paused_until"],
+        "runner_online": cur["runner_online"],
+        "selectors_rev": cur["selectors_rev"],
+        "providers": providers,
         "workspace": str(WORKSPACE),
     }
 
@@ -344,12 +412,19 @@ def _status() -> Dict[str, Any]:
 # ---------------------------------------------------------------- 通用
 @app.get("/api/health")
 def health() -> dict:
-    return {"status": "online", "service": "gemini-web-bridge", "version": __version__, "workspace": str(WORKSPACE)}
+    return {
+        "status": "online",
+        "service": "gemini-web-bridge",
+        "version": __version__,
+        "default_provider": DEFAULT_PROVIDER,
+        "providers": list(SUPPORTED_PROVIDERS),
+        "workspace": str(WORKSPACE),
+    }
 
 
 @app.get("/api/status")
-def status() -> dict:
-    return _status()
+def status(provider: Optional[str] = None) -> dict:
+    return _status(provider)
 
 
 @app.post("/api/workspace/prune")
@@ -375,8 +450,14 @@ def create_jobs(payload: List[JobIn]) -> List[dict]:
 
 
 @app.get("/api/jobs")
-def list_jobs(status: Optional[str] = None, tag: Optional[str] = None, ids: Optional[str] = None) -> List[dict]:
-    jobs = store.list(status, tag)
+def list_jobs(
+    status: Optional[str] = None,
+    tag: Optional[str] = None,
+    ids: Optional[str] = None,
+    provider: Optional[str] = None,
+) -> List[dict]:
+    prov = _norm_provider(provider) if provider else None
+    jobs = store.list(status, tag, prov)
     if ids is not None:
         id_set = {item.strip() for item in ids.split(",") if item.strip()}
         jobs = [job for job in jobs if job.id in id_set]
@@ -417,34 +498,38 @@ def cancel_job(job_id: str) -> dict:
 
 # ---------------------------------------------------------------- 插件侧
 @app.get("/api/runner/next")
-def runner_next(inline_refs: bool = True) -> dict:
+def runner_next(provider: str = DEFAULT_PROVIDER, inline_refs: bool = True) -> dict:
+    prov = _norm_provider(provider)
     with store.lock:
-        runner_state["last_seen"] = time.time()
-    current = _status()
+        runner_states[prov]["last_seen"] = time.time()
+    current = _status(prov)
     if current["paused"]:
         return {"has_task": False, "paused": True, "reason": current["pause_reason"], "paused_until": current["paused_until"], **current}
     while True:
-        job = store.claim_next(LOCK_TIMEOUT)
+        job = store.claim_next(LOCK_TIMEOUT, provider=prov)
         if not job:
-            return {"has_task": False, "paused": False, **_status()}
+            return {"has_task": False, "paused": False, **_status(prov)}
         payload = _task_payload(job, inline_refs=inline_refs)
         if payload is not None:
             return payload
 
 
 @app.get("/api/runner/resume/{job_id}")
-def runner_resume(job_id: str, inline_refs: bool = True) -> dict:
-    """页面刷新（开临时对话时 Gemini 会整页刷新）后，插件凭 job_id 取回刚才那个任务继续做，不用等锁超时。"""
+def runner_resume(job_id: str, provider: Optional[str] = None, inline_refs: bool = True) -> dict:
+    """页面刷新（开临时对话时页面可能整页刷新）后，插件凭 job_id 取回刚才那个任务继续做，不用等锁超时。"""
+    prov = _norm_provider(provider) if provider else None
     with store.lock:
-        runner_state["last_seen"] = time.time()
+        if prov:
+            runner_states[prov]["last_seen"] = time.time()
         job = store.get(job_id)
-        if not job or job.status != RUNNING:
-            return {"has_task": False, "paused": False, "reason": "任务已不在执行中", **_status()}
+        if not job or job.status != RUNNING or (prov and job.provider != prov):
+            return {"has_task": False, "paused": False, "reason": "任务已不在执行中", **_status(prov)}
+        runner_states[job.provider]["last_seen"] = time.time()
         job.started_at = time.time()      # 续租，避免被当成掉线回收
         store.save(job)
     payload = _task_payload(job, inline_refs=inline_refs)
     if payload is None:
-        return {"has_task": False, "paused": False, "reason": "参考图已不存在", **_status()}
+        return {"has_task": False, "paused": False, "reason": "参考图已不存在", **_status(job.provider)}
     return {**payload, "resumed": True}
 
 
@@ -452,8 +537,9 @@ def runner_resume(job_id: str, inline_refs: bool = True) -> dict:
 def runner_reference(job_id: str, index: int) -> dict:
     """按需拉取单张参考图，避免页面刷新反复传大图或撞上扩展 64MB 消息上限。"""
     with store.lock:
-        runner_state["last_seen"] = time.time()
         job = store.get(job_id)
+        if job:
+            runner_states[job.provider]["last_seen"] = time.time()
     if not job:
         raise HTTPException(404, "任务不存在")
     if index < 0 or index >= len(job.reference_images):
@@ -491,6 +577,7 @@ def _task_payload(job: Job, inline_refs: bool = True) -> Optional[dict]:
     return {
         "has_task": True,
         "job_id": job.id,
+        "provider": job.provider,
         "attempt": job.attempts,
         "prompt": job.prompt,
         "prompt_single_line": prompt_single_line,
@@ -498,17 +585,18 @@ def _task_payload(job: Job, inline_refs: bool = True) -> Optional[dict]:
         "timeout_sec": job.timeout_sec,
         "references": references,
         "label": job.output_name or job.id,
-        **_status(),
+        **_status(job.provider),
     }
 
 
 @app.post("/api/runner/complete")
 def runner_complete(payload: CompleteIn) -> dict:
     with store.lock:
-        runner_state["last_seen"] = time.time()
         job = store.get(payload.job_id)
         if not job:
             raise HTTPException(404, "任务不存在")
+        prov = job.provider
+        runner_states[prov]["last_seen"] = time.time()
         if job.status in FINAL_STATES:
             return {"success": True, "ignored": True, "status": job.status}
         if job.status != RUNNING:
@@ -516,7 +604,7 @@ def runner_complete(payload: CompleteIn) -> dict:
     if not payload.images:
         raise HTTPException(400, "images 为空")
 
-    decoded = [_decode_image(item) for item in payload.images]
+    decoded = [_decode_image(item, provider=prov) for item in payload.images]
     with store.lock:
         job = store.get(payload.job_id)
         if not job:
@@ -536,16 +624,18 @@ def runner_complete(payload: CompleteIn) -> dict:
 
         job.status, job.result_paths, job.finished_at = DONE, paths, time.time()
         store.save(job)
-    return {"success": True, "job_id": job.id, "result_paths": paths, "result_sizes": sizes, **_status()}
+    return {"success": True, "job_id": job.id, "result_paths": paths, "result_sizes": sizes, **_status(prov)}
 
 
 @app.post("/api/runner/fail")
 def runner_fail(payload: FailIn) -> dict:
     with store.lock:
-        runner_state["last_seen"] = time.time()
         job = store.get(payload.job_id)
         if not job:
             raise HTTPException(404, "任务不存在")
+        prov = job.provider
+        st = runner_states[prov]
+        st["last_seen"] = time.time()
         if job.status != RUNNING:
             return {"ignored": True, "status": job.status}
 
@@ -553,23 +643,30 @@ def runner_fail(payload: FailIn) -> dict:
         if payload.snapshot:
             FAIL_DIR.mkdir(parents=True, exist_ok=True)
             target = FAIL_DIR / f"{_stamp()}_{job.id}_a{job.attempts}_{_safe_name(payload.code)}.json"
-            record = {"job_id": job.id, "output_name": job.output_name, "attempt": job.attempts, "code": payload.code,
+            record = {"job_id": job.id, "provider": prov, "output_name": job.output_name, "attempt": job.attempts, "code": payload.code,
                       "step": payload.step, "error": payload.error, "prompt": job.prompt, "snapshot": payload.snapshot}
             target.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
             snapshot_path = str(target)
 
         job.error, job.error_code = payload.error[:2000], payload.code
+        label = "ChatGPT" if prov == "chatgpt" else "Gemini"
         if payload.code == "quota":
-            # 额度用完不算失败次数：任务回队列，整个执行器暂停到 Gemini 给出的恢复时间
+            # 额度用完不算失败次数：任务回队列，仅暂停当前站点执行器到给出的恢复时间
             job.attempts = max(0, job.attempts - 1)
             job.status = QUEUED
             now = time.time()
             if payload.pause_until and now < payload.pause_until < now + MAX_QUOTA_PAUSE:
-                until, how = payload.pause_until + 60, "按 Gemini 提示的恢复时间"
+                until, how = payload.pause_until + 60, f"按 {label} 提示的恢复时间"
             else:
                 until, how = now + (payload.pause_sec or QUOTA_PAUSE_SEC), "未读到恢复时间，按默认时长"
-            runner_state["paused_until"] = until
-            runner_state["pause_reason"] = f"Gemini 生图额度已用完（{how}，{time.strftime('%m-%d %H:%M', time.localtime(until))} 恢复）：" + payload.error[:160]
+            st["paused_until"] = until
+            st["pause_reason"] = f"{label} 生图额度已用完（{how}，{time.strftime('%m-%d %H:%M', time.localtime(until))} 恢复）：" + payload.error[:160]
+        elif payload.code == "challenge":
+            # 触发人机校验或登录失效：不尝试绕过，任务退回队列并暂停当前站点等待人工处理
+            job.attempts = max(0, job.attempts - 1)
+            job.status = QUEUED
+            st["manual_pause"] = True
+            st["pause_reason"] = f"{label} 需要人工完成验证/登录，完成后请执行 resume：" + payload.error[:160]
         elif payload.code == "interrupted":
             # 页面意外刷新导致中断：不算失败次数，直接回队列
             job.attempts = max(0, job.attempts - 1)
@@ -580,28 +677,30 @@ def runner_fail(payload: FailIn) -> dict:
             job.status, job.finished_at = FAILED, time.time()
         store.save(job)
         job_status = job.status
-    return {"job_status": job_status, "snapshot_path": snapshot_path, **_status()}
+    return {"job_status": job_status, "snapshot_path": snapshot_path, **_status(prov)}
 
 
 @app.get("/api/selectors")
-def get_selectors() -> dict:
-    return load_selector_overrides()
+def get_selectors(provider: str = DEFAULT_PROVIDER) -> dict:
+    return load_selector_overrides(provider)
 
 
 @app.post("/api/runner/selectors/defaults")
-def save_default_selectors(payload: Dict[str, Any]) -> dict:
-    """插件把内置默认选择器发过来，存一份 selectors.default.json 方便对照着写覆盖。"""
-    target = WORKSPACE / "selectors.default.json"
+def save_default_selectors(payload: Dict[str, Any], provider: str = DEFAULT_PROVIDER) -> dict:
+    """插件把内置默认选择器发过来，存一份 selectors[.provider].default.json 方便对照着写覆盖。"""
+    target = _defaults_selectors_file_for(provider)
     target.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"path": str(target)}
 
 
 @app.post("/api/runner/log")
 def runner_log(payload: LogIn) -> dict:
+    prov = _norm_provider(payload.provider)
     with store.lock:
-        runner_state["last_seen"] = time.time()
+        runner_states[prov]["last_seen"] = time.time()
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    target = LOG_DIR / f"runner-{time.strftime('%Y%m%d')}.log"
+    prefix = "runner" if prov == DEFAULT_PROVIDER else f"runner-{prov}"
+    target = LOG_DIR / f"{prefix}-{time.strftime('%Y%m%d')}.log"
     with log_lock, target.open("a", encoding="utf-8") as fh:
         for line in payload.lines[-500:]:
             fh.write(line.replace("\n", " ")[:2000] + "\n")
@@ -610,30 +709,43 @@ def runner_log(payload: LogIn) -> dict:
 
 @app.post("/api/runner/diagnostics")
 def runner_diagnostics(payload: Dict[str, Any]) -> dict:
+    prov = _norm_provider(payload.get("provider"))
     DIAG_DIR.mkdir(parents=True, exist_ok=True)
     text = json.dumps(payload, ensure_ascii=False, indent=2)
-    target = DIAG_DIR / f"diag-{_stamp()}.json"
+    name = f"diag-{_stamp()}.json" if prov == DEFAULT_PROVIDER else f"diag-{prov}-{_stamp()}.json"
+    target = DIAG_DIR / name
     target.write_text(text, encoding="utf-8")
     (DIAG_DIR / "latest.json").write_text(text, encoding="utf-8")
+    (DIAG_DIR / f"latest.{prov}.json").write_text(text, encoding="utf-8")
     return {"path": str(target), "summary": payload.get("summary", "")}
 
 
 @app.get("/api/diagnostics/latest")
-def latest_diagnostics() -> dict:
+def latest_diagnostics(provider: Optional[str] = None) -> dict:
+    if provider:
+        prov = _norm_provider(provider)
+        candidate = DIAG_DIR / f"latest.{prov}.json"
+        if candidate.is_file():
+            return json.loads(candidate.read_text(encoding="utf-8"))
+        if prov != DEFAULT_PROVIDER:
+            raise HTTPException(404, f"还没有 {prov} 诊断报告：在对应页面面板上点「诊断」")
     latest = DIAG_DIR / "latest.json"
     if not latest.is_file():
-        raise HTTPException(404, "还没有诊断报告：在 Gemini 页面面板上点「诊断」")
+        raise HTTPException(404, "还没有诊断报告：在页面面板上点「诊断」")
     return json.loads(latest.read_text(encoding="utf-8"))
 
 
 @app.post("/api/runner/pause")
 def runner_pause(payload: PauseIn) -> dict:
+    targets = [_norm_provider(payload.provider)] if payload.provider else list(SUPPORTED_PROVIDERS)
     with store.lock:
-        runner_state["manual_pause"] = payload.paused
-        runner_state["pause_reason"] = payload.reason if payload.paused else ""
-        if not payload.paused:
-            runner_state["paused_until"] = 0.0
-    return _status()
+        for prov in targets:
+            st = runner_states[prov]
+            st["manual_pause"] = payload.paused
+            st["pause_reason"] = payload.reason if payload.paused else ""
+            if not payload.paused:
+                st["paused_until"] = 0.0
+    return _status(payload.provider)
 
 
 __all__ = ["app", "store", "RUNNING"]

@@ -15,13 +15,20 @@ async function toDataUrl(response) {
 let pendingCapture = null;
 const describeUrl = (u) => { try { const x = new URL(u); return x.protocol === "https:" ? x.host : x.protocol; } catch (_) { return String(u).slice(0, 30); } };
 
-function isGeminiDownload(item, url) {
-  if (url.startsWith("data:image/") || url.startsWith("blob:https://gemini.google.com/")) return true;
+function isAllowedDownload(item, url) {
+  if (
+    url.startsWith("data:image/") ||
+    url.startsWith("blob:https://gemini.google.com/") ||
+    url.startsWith("blob:https://chatgpt.com/")
+  ) return true;
   try {
     const h = new URL(url).hostname;
-    if (/(^|\.)(gemini\.google\.com|googleusercontent\.com|google\.com|gstatic\.com)$/i.test(h)) return true;
+    if (/(^|\.)(gemini\.google\.com|googleusercontent\.com|google\.com|gstatic\.com|chatgpt\.com|oaiusercontent\.com|oaistatic\.com)$/i.test(h)) return true;
   } catch (_) {}
-  return typeof item.referrer === "string" && item.referrer.startsWith("https://gemini.google.com/");
+  return typeof item.referrer === "string" && (
+    item.referrer.startsWith("https://gemini.google.com/") ||
+    item.referrer.startsWith("https://chatgpt.com/")
+  );
 }
 
 function dropDownload(id) {
@@ -56,8 +63,8 @@ function waitDownloadDone(id, timeoutMs) {
 chrome.downloads.onCreated.addListener(async (item) => {
   if (!pendingCapture) return;
   const url = item.finalUrl || item.url || "";
-  if (!isGeminiDownload(item, url)) return;
-  const { resolve, timer } = pendingCapture;
+  if (!isAllowedDownload(item, url)) return;
+  const { resolve, timer, referrer } = pendingCapture;
   pendingCapture = null;
   clearTimeout(timer);
   const host = describeUrl(url);
@@ -66,12 +73,12 @@ chrome.downloads.onCreated.addListener(async (item) => {
       dropDownload(item.id);
       return resolve({ success: true, url, host });
     }
-    // blob: 地址 Gemini 点完就会作废，页面里再读会 Failed to fetch，所以直接让 Chrome 下完
+    // blob: 地址点完可能立刻作废，页面里再读会 Failed to fetch，所以直接让 Chrome 下完
     let fetchError = url.startsWith("blob:") ? "blob 地址只能落盘" : "";
     if (!fetchError) {
       chrome.downloads.pause(item.id, () => void chrome.runtime.lastError);
       try {
-        const response = await fetch(url, { credentials: "include", referrer: "https://gemini.google.com/" });
+        const response = await fetch(url, { credentials: "include", referrer: referrer || "https://gemini.google.com/" });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const type = response.headers.get("content-type") || "";
         if (!type.startsWith("image/")) throw new Error(`不是图片: ${type}`);
@@ -101,7 +108,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       pendingCapture.resolve({ success: false, error: "被新的捕获请求替换" });
     }
     new Promise((resolve) => {
-      const capture = { resolve, timer: null };
+      const capture = { resolve, timer: null, referrer: request.referrer || "https://gemini.google.com/" };
       capture.timer = setTimeout(() => {
         if (pendingCapture === capture) pendingCapture = null;
         resolve({ success: false, error: "没有捕获到下载" });
@@ -124,8 +131,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   }
 
   if (request.action === "FETCH_IMAGE") {
-    // 带上 Google 登录 cookie 抓原图
-    fetch(request.url, { credentials: "include", referrer: "https://gemini.google.com/" })
+    // 带上登录 cookie 抓原图
+    fetch(request.url, { credentials: "include", referrer: request.referrer || "https://gemini.google.com/" })
       .then(async (response) => {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const type = response.headers.get("content-type") || "";

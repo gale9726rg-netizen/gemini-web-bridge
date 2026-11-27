@@ -32,6 +32,8 @@ def _post(args) -> dict:
     for key in ("output_dir", "output_name", "tag"):
         if getattr(args, key, None):
             opts[key] = getattr(args, key)
+    if getattr(args, "provider", None):
+        opts["provider"] = args.provider
     if args.no_temp:
         opts["temporary_chat"] = False
     opts["max_attempts"] = args.attempts
@@ -85,10 +87,12 @@ def main(argv=None) -> int:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--workspace", default="bridge_workspace", help="任务与默认输出目录")
-    p.add_argument("--open", action="store_true", help="启动后打开 Gemini 网页")
+    p.add_argument("--open", action="store_true", help="启动后打开对应生图网页")
+    p.add_argument("--provider", choices=("gemini", "chatgpt", "both"), default="gemini", help="配合 --open 打开哪个站点（默认 gemini）")
 
     def add_job_args(sp):
         sp.add_argument("prompt", help="提示词，或 .txt/.md 文件路径")
+        sp.add_argument("-p", "--provider", choices=("gemini", "chatgpt"), default="gemini", help="生图站点（默认 gemini）")
         sp.add_argument("-r", "--ref", action="append", default=[], help="参考图（可选，可多次指定）")
         sp.add_argument("-o", "--output-dir")
         sp.add_argument("-n", "--output-name")
@@ -106,20 +110,25 @@ def main(argv=None) -> int:
 
     p = sub.add_parser("import-txt", help="导入旧 Banner 项目 ready/*.txt")
     p.add_argument("directory")
+    p.add_argument("-p", "--provider", choices=("gemini", "chatgpt"), default="gemini")
     p.add_argument("-o", "--output-dir")
     p.add_argument("--tag", default="legacy")
 
-    sub.add_parser("status")
+    p = sub.add_parser("status")
+    p.add_argument("-p", "--provider", choices=("gemini", "chatgpt"))
     p = sub.add_parser("list")
     p.add_argument("--status")
     p.add_argument("--tag")
+    p.add_argument("-p", "--provider", choices=("gemini", "chatgpt"))
     for name in ("retry", "cancel"):
         sub.add_parser(name).add_argument("job_id")
-    sub.add_parser("pause")
-    sub.add_parser("resume")
-    sub.add_parser("diag", help="查看最近一次诊断报告")
+    for name in ("pause", "resume"):
+        sub.add_parser(name).add_argument("-p", "--provider", choices=("gemini", "chatgpt"), help="只暂停/恢复指定站点（不填则全部）")
+    p = sub.add_parser("diag", help="查看最近一次诊断报告")
+    p.add_argument("-p", "--provider", choices=("gemini", "chatgpt"))
     p = sub.add_parser("selectors", help="查看选择器覆盖")
-    p.add_argument("--init", action="store_true", help="在工作区生成 selectors.json 模板")
+    p.add_argument("--init", action="store_true", help="在工作区生成 selectors[.provider].json 模板")
+    p.add_argument("-p", "--provider", choices=("gemini", "chatgpt"), default="gemini")
     p.add_argument("--workspace", default="bridge_workspace")
     p = sub.add_parser("prune", help="清理旧的历史任务 JSON、日志与失败现场（不删输出图）")
     p.add_argument("--days", type=float, default=30.0, help="清理早于指定天数的记录（默认 30 天）")
@@ -131,13 +140,17 @@ def main(argv=None) -> int:
         import uvicorn  # 延迟导入：只用客户端时不需要装 uvicorn
 
         if args.open:
-            webbrowser.open("https://gemini.google.com/app?bridge=1")
-        print(f"[*] Gemini Web Bridge: http://{args.host}:{args.port}  工作区: {os.environ['GEMINI_BRIDGE_WORKSPACE']}")
+            if args.provider in ("gemini", "both"):
+                webbrowser.open("https://gemini.google.com/app?bridge=1")
+            if args.provider in ("chatgpt", "both"):
+                webbrowser.open("https://chatgpt.com/?temporary-chat=true&bridge=1")
+        print(f"[*] Web Bridge (默认 Gemini，兼容 ChatGPT): http://{args.host}:{args.port}  工作区: {os.environ['GEMINI_BRIDGE_WORKSPACE']}")
         uvicorn.run("gemini_bridge.server:app", host=args.host, port=args.port, log_level="warning")
         return 0
 
     if args.cmd == "selectors" and args.init:
-        target = Path(args.workspace) / "selectors.json"
+        filename = "selectors.json" if args.provider == "gemini" else f"selectors.{args.provider}.json"
+        target = Path(args.workspace) / filename
         if target.exists():
             print(f"[!] 已存在，不覆盖: {target.resolve()}")
             return 1
@@ -175,6 +188,7 @@ def main(argv=None) -> int:
             for path in sorted(Path(args.directory).glob("*.txt")):
                 job = parse_legacy_txt(path)
                 job["tag"] = args.tag
+                job["provider"] = args.provider
                 if args.output_dir:
                     job["output_dir"] = args.output_dir
                 jobs.append(job)
@@ -182,26 +196,26 @@ def main(argv=None) -> int:
             print(f"[*] 已导入 {len(created)} 个任务")
             return 0
         if args.cmd == "status":
-            _print(client.status())
+            _print(client.status(args.provider))
         elif args.cmd == "list":
-            _print([{k: j[k] for k in ("id", "output_name", "tag", "status", "attempts", "error")} for j in client.list(args.status, args.tag)])
+            _print([{k: j[k] for k in ("id", "provider", "output_name", "tag", "status", "attempts", "error")} for j in client.list(args.status, args.tag, provider=args.provider)])
         elif args.cmd == "retry":
             _print(client.retry(args.job_id))
         elif args.cmd == "cancel":
             _print(client.cancel(args.job_id))
         elif args.cmd == "pause":
-            _print(client.pause(True))
+            _print(client.pause(True, provider=args.provider))
         elif args.cmd == "resume":
-            _print(client.pause(False))
+            _print(client.pause(False, provider=args.provider))
         elif args.cmd == "diag":
-            report = client.latest_diagnostics()
-            print(f"[*] {report.get('time', '')}  插件 v{report.get('version', '?')}  {report.get('summary', '')}")
+            report = client.latest_diagnostics(args.provider)
+            print(f"[*] {report.get('time', '')}  [{report.get('provider', 'gemini')}] 插件 v{report.get('version', '?')}  {report.get('summary', '')}")
             for check in report.get("checks", {}).values():
                 mark = "OK " if check.get("ok") else ("XX " if check.get("required") else "-- ")
                 detail = check.get("element") or check.get("note") or ""
                 print(f"  {mark}{check.get('label')}: {detail}")
         elif args.cmd == "selectors":
-            _print(client.selectors())
+            _print(client.selectors(args.provider))
         elif args.cmd == "prune":
             _print(client.prune(args.days))
         return 0

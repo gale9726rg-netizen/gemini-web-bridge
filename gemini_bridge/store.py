@@ -11,6 +11,10 @@ from dataclasses import asdict, dataclass, field  # noqa: F401
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+# 支持的生图站点（默认 gemini）
+DEFAULT_PROVIDER = "gemini"
+SUPPORTED_PROVIDERS = ("gemini", "chatgpt")
+
 # 任务状态
 QUEUED = "queued"        # 等待浏览器领取
 RUNNING = "running"      # 浏览器已领取，正在生图
@@ -23,6 +27,7 @@ FINAL_STATES = {DONE, FAILED, CANCELLED}
 @dataclass
 class Job:
     prompt: str
+    provider: str = DEFAULT_PROVIDER                            # "gemini"（默认）或 "chatgpt"
     reference_images: List[str] = field(default_factory=list)   # 本地图片绝对路径
     output_dir: str = ""                                        # 结果保存目录，空则用工作区 outputs/
     output_name: str = ""                                       # 结果文件名（不含扩展名），空则用 id
@@ -90,28 +95,34 @@ class JobStore:
         with self.lock:
             return self._jobs.get(job_id)
 
-    def list(self, status: Optional[str] = None, tag: Optional[str] = None) -> List[Job]:
+    def list(self, status: Optional[str] = None, tag: Optional[str] = None, provider: Optional[str] = None) -> List[Job]:
         with self.lock:
             jobs = list(self._jobs.values())
         if status:
             jobs = [j for j in jobs if j.status == status]
+        if provider:
+            jobs = [j for j in jobs if j.provider == provider]
         if tag:
             jobs = [j for j in jobs if j.tag == tag or j.tag.startswith(tag.rstrip("/") + "/")]
         return sorted(jobs, key=lambda j: j.created_at)
 
-    def counts(self) -> Dict[str, int]:
+    def counts(self, provider: Optional[str] = None) -> Dict[str, int]:
         result: Dict[str, int] = {}
         with self.lock:
             for job in self._jobs.values():
+                if provider and job.provider != provider:
+                    continue
                 result[job.status] = result.get(job.status, 0) + 1
         return result
 
     # ---------- 调度 ----------
-    def claim_next(self, lock_timeout: float) -> Optional[Job]:
+    def claim_next(self, lock_timeout: float, provider: Optional[str] = None) -> Optional[Job]:
         """领取下一个任务；超时未回报的 running 任务视为掉线，按重试上限重新排队或标记失败。"""
         now = time.time()
         with self.lock:
             for job in self._jobs.values():
+                if provider and job.provider != provider:
+                    continue
                 if job.status == RUNNING and now - job.started_at > max(lock_timeout, job.timeout_sec + 60):
                     if job.attempts >= job.max_attempts:
                         job.status = FAILED
@@ -122,7 +133,7 @@ class JobStore:
                         job.status = QUEUED
                         job.error = "浏览器端超时未回报，已重新排队"
                     self.save(job)
-            queued = [j for j in self._jobs.values() if j.status == QUEUED]
+            queued = [j for j in self._jobs.values() if j.status == QUEUED and (not provider or j.provider == provider)]
             if not queued:
                 return None
             job = sorted(queued, key=lambda j: (-j.priority, j.attempts, j.created_at))[0]

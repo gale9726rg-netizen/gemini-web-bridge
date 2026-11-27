@@ -3,6 +3,9 @@
   window.__GWB_RUNNER__ = true;
 
   const S = window.GWB_SELECTORS;
+  const P = window.GWB_PROVIDER;
+  if (!S || !P) return;
+
   const VERSION = chrome.runtime.getManifest().version;
   // 默认选择器快照（覆盖时以它为底，正则序列化成 "/源码/标志"）
   const encodeSel = (v) => (v instanceof RegExp ? `/${v.source}/${v.flags}` : Array.isArray(v) ? [...v] : v);
@@ -58,7 +61,7 @@
   const hud = document.createElement("div");
   hud.id = "gwb-hud";
   hud.innerHTML = `
-    <div class="gwb-head"><b>Gemini Web Bridge</b><span class="gwb-min" title="折叠">—</span></div>
+    <div class="gwb-head"><b>${P.title}</b><span class="gwb-min" title="折叠">—</span></div>
     <div class="gwb-body">
       <div class="gwb-status">未启动</div>
       <div class="gwb-current"></div>
@@ -73,7 +76,7 @@
       </div>
       <div class="gwb-row gwb-cfg">
         <input class="gwb-url" spellcheck="false"/>
-        <label title="打开 Gemini 时自动开始"><input type="checkbox" class="gwb-auto"/>自动</label>
+        <label title="打开页面时自动开始"><input type="checkbox" class="gwb-auto"/>自动</label>
       </div>
     </div>`;
   const style = document.createElement("style");
@@ -95,7 +98,7 @@
   const $ = (sel) => hud.querySelector(sel);
   const ui = { status: $(".gwb-status"), current: $(".gwb-current"), log: $(".gwb-log"), toggle: $(".gwb-toggle") };
 
-  // 面板日志和未上传的日志都存在 sessionStorage（按标签页隔离），Gemini 整页刷新后自动接上
+  // 面板日志和未上传日志存在 sessionStorage（按标签页隔离），页面整页刷新后自动接上
   const LOG_KEY = "gwb_log", UNSENT_KEY = "gwb_unsent", PENDING_KEY = "gwb_pending";
   const persistLog = () => {
     try {
@@ -108,7 +111,7 @@
     ui.log.textContent += (ui.log.textContent ? "\n" : "") + line;
     ui.log.textContent = ui.log.textContent.split("\n").slice(-200).join("\n");
     ui.log.scrollTop = ui.log.scrollHeight;
-    console.log("[GWB]", msg);
+    console.log(`[GWB:${P.id}]`, msg);
     logBuffer.push(line);
     persistLog();
   }
@@ -118,20 +121,19 @@
     try { logBuffer.push(...JSON.parse(sessionStorage.getItem(UNSENT_KEY) || "[]")); } catch (_) {}
     if (old) log("—— 页面已刷新，日志已接上 ——");
   })();
-  // 面板日志同步写到本地 bridge_workspace/logs/，出问题直接把文件发过来即可
   async function flushLogs() {
     if (!logBuffer.length) return;
     const lines = logBuffer.splice(0, logBuffer.length);
-    try { await api("/api/runner/log", { lines, version: VERSION }); }
+    try { await api("/api/runner/log", { lines, version: VERSION, provider: P.id }); }
     catch (_) { logBuffer.unshift(...lines.slice(-300)); }
     persistLog();
   }
   setInterval(flushLogs, 3000);
   window.addEventListener("pagehide", persistLog);
 
-  // 执行中的任务也记在 sessionStorage：开临时对话导致整页刷新后，凭它续做同一个任务
+  // 执行中的任务也记在 sessionStorage：开临时对话整页刷新后凭它续做同一个任务
   const getPending = () => { try { return JSON.parse(sessionStorage.getItem(PENDING_KEY) || "null"); } catch (_) { return null; } };
-  const setPending = (v) => sessionStorage.setItem(PENDING_KEY, JSON.stringify({ ...v, ts: Date.now() }));
+  const setPending = (v) => sessionStorage.setItem(PENDING_KEY, JSON.stringify({ ...v, provider: P.id, ts: Date.now() }));
   const clearPending = () => sessionStorage.removeItem(PENDING_KEY);
   const setStatus = (s) => { ui.status.textContent = s; };
 
@@ -147,22 +149,29 @@
   })();
 
   // ------------------------------------------------------------ DOM 工具
+  const norm = (s) => String(s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
   const visible = (el) => !!el && el.isConnected && (el.offsetParent !== null || el.getClientRects().length > 0);
   const enabled = (el) => el && !el.disabled && el.getAttribute("aria-disabled") !== "true";
-  const outsideChat = (el) => !el.closest("model-response, user-query, #gwb-hud");
+  const outsideHud = (el) => !el.closest("#gwb-hud");
+  const outsideChat = (el) => !el.closest(P.chatScopeSelector);
 
   function q(list, root = document, filter = () => true) {
-    for (const sel of list) {
-      for (const el of root.querySelectorAll(sel)) if (visible(el) && filter(el)) return el;
+    for (const sel of list || []) {
+      try {
+        for (const el of root.querySelectorAll(sel)) if (visible(el) && filter(el)) return el;
+      } catch (_) {}
     }
     return null;
   }
   function qAll(list, root = document) {
     const out = new Set();
-    for (const sel of list) root.querySelectorAll(sel).forEach((el) => out.add(el));
+    for (const sel of list || []) {
+      try { root.querySelectorAll(sel).forEach((el) => out.add(el)); } catch (_) {}
+    }
     return [...out];
   }
   function byText(regex, root = document, filter = () => true) {
+    if (!regex) return null;
     return [...root.querySelectorAll("button, a, [role='button'], [role='menuitem']")].find((el) => {
       const label = `${el.getAttribute("aria-label") || ""} ${el.getAttribute("mattooltip") || ""} ${el.textContent || ""}`.trim();
       return visible(el) && regex.test(label) && !el.closest("#gwb-hud") && filter(el);
@@ -186,72 +195,19 @@
 
   const editor = () => q(S.editor, document, outsideChat);
   const inputArea = () => { const e = editor(); return e && (S.inputArea.map((s) => e.closest(s)).find(Boolean) || e.parentElement?.parentElement?.parentElement) || document.body; };
-  const responses = () => qAll(S.response).filter(outsideHud);
-  function outsideHud(el) { return !el.closest("#gwb-hud"); }
-  const isGenerating = () => !!q(S.stopButton);
+  function responses() {
+    for (const sel of S.response || []) {
+      try {
+        const list = [...document.querySelectorAll(sel)].filter(outsideHud);
+        if (list.length) return list;
+      } catch (_) {}
+    }
+    return [];
+  }
+  const isGenerating = () => P.isGenerating(ctx);
   function sendButton() {
     return q(S.sendButton, document, enabled) ||
       [...document.querySelectorAll("button")].find((b) => visible(b) && enabled(b) && outsideChat(b) && S.sendButtonText.test(`${b.getAttribute("aria-label") || ""}`));
-  }
-
-  // ------------------------------------------------------------ 第 1 步：新的（临时）对话
-  // 顺序：先到空白的新对话页（点「发起新对话」，不行就整页跳到 /app）→ 等「临时对话」按钮出现 → 点它。
-  // 点临时对话可能整页刷新：点之前在 sessionStorage 记 phase=temp_clicked，刷新后直接续做，不再点第二次（否则会切回普通对话）。
-  const geminiHome = () => {
-    const m = location.pathname.match(/^(\/u\/\d+)\//);
-    return `${location.origin}${m ? m[1] : ""}/app`;
-  };
-  const isBlankChat = () => !responses().length && !/\/app\/[0-9a-z_-]{6,}/i.test(location.pathname);
-  const tempButton = () => q(S.tempChat, document, outsideChat) || byText(S.tempChatText, document, outsideChat);
-
-  function tempState() {
-    const btn = tempButton();
-    const holder = btn && btn.closest("[data-test-id*='temp-chat']");
-    const els = [btn, holder].filter(Boolean);
-    const on = els.some((el) =>
-      el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-checked") === "true" ||
-      /(^|\s)(active|selected|checked|is-on|toggled)(\s|$)/i.test(typeof el.className === "string" ? el.className : "") ||
-      /关闭临时|退出临时|结束临时|turn off temporary|exit temporary|leave temporary/i.test(`${el.getAttribute("aria-label") || ""} ${el.getAttribute("mattooltip") || ""}`));
-    const active = on || /temp/i.test(location.search + location.hash) || S.tempActiveText.test(document.body.innerText.slice(0, 20000));
-    return { active, detail: `按钮 ${btn ? describe(btn) : "无"}${holder && holder !== btn ? ` 容器 ${describe(holder)}` : ""}，地址 ${location.pathname}${location.search}` };
-  }
-  const tempActive = () => tempState().active;
-
-  async function reloadToHome(job, tries, why, signal) {
-    checkAborted(signal);
-    log(`${why}，整页打开新对话页（第 ${tries} 次）`);
-    setPending({ job_id: job.job_id, label: job.label, phase: "opening", tries });
-    await flushLogs();
-    location.assign(geminiHome());
-    await sleep(60000, signal);    // 页面即将刷新，刷新后由 loop 续做
-  }
-
-  async function openFreshChat(job, tries, signal) {
-    if (!isBlankChat()) {
-      const btn = q(S.newChat, document, outsideChat) || byText(S.newChatText, document, outsideChat);
-      if (btn) { log("点击「发起新对话」"); await flushLogs(); realClick(btn); await waitFor(isBlankChat, 6000, 300, signal); }
-      if (!isBlankChat()) {
-        if (tries < 3) return reloadToHome(job, tries + 1, btn ? "点了新对话但页面没变空白" : "没找到「发起新对话」按钮", signal);
-        log("⚠ 打不开新对话，继续在当前对话中执行");
-      }
-    }
-    if (!job.temporary_chat) return;
-    if (tempActive()) { log("已在临时对话中"); return; }
-    // 临时对话按钮比输入框晚渲染，最多等 12 秒
-    const tbtn = await waitFor(tempButton, 12000, 300, signal);
-    if (!tbtn) {
-      if (tries < 3) return reloadToHome(job, tries + 1, "新对话页没出现「临时对话」按钮", signal);
-      const msg = "没找到「临时对话」按钮";
-      if (cfg.strictTemporary) throw Object.assign(new Error(msg), { code: "temporary_chat", retryable: false });
-      log(`⚠ ${msg}，改用普通新对话`);
-      return;
-    }
-    log(`点击「临时对话」${describe(tbtn)}（页面可能整页刷新，刷新后自动续做）`);
-    setPending({ job_id: job.job_id, label: job.label, phase: "temp_clicked", tries });
-    await flushLogs();
-    realClick(tbtn);
-    const ok = await waitFor(tempActive, 5000, 300, signal);
-    log(ok ? "已开启临时对话（页面未刷新）" : `点了临时对话，状态未确认：${tempState().detail}`);
   }
 
   // ------------------------------------------------------------ 第 2 步：上传参考图
@@ -281,11 +237,15 @@
     const dt = new DataTransfer(); files.forEach((f) => dt.items.add(f));
     for (const type of ["dragenter", "dragover", "drop"]) target.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
   }
+  function pickFileInput() {
+    const inputs = [...document.querySelectorAll("input[type='file']")].filter((i) => !i.disabled);
+    return inputs.find((i) => !i.accept || /image|\*/i.test(i.accept)) || inputs[0] || null;
+  }
   async function tryFileInput(files, signal) {
-    let input = document.querySelector("input[type='file']");
+    let input = pickFileInput();
     if (!input) {
       const menu = q(S.uploadMenuButton); if (menu) { realClick(menu); await sleep(800, signal); }
-      input = document.querySelector("input[type='file']");
+      input = pickFileInput();
     }
     if (!input) return;
     const dt = new DataTransfer(); files.forEach((f) => dt.items.add(f));
@@ -323,36 +283,17 @@
       }
     }
     if (previewCount() < want) throw Object.assign(new Error(`参考图上传失败（预览 ${previewCount() - before}/${files.length}）`), { code: "upload" });
-    // 等上传转圈结束、发送按钮可用
     await waitFor(() => !uploadBusy(), 60000, 400, signal);
     await sleep(800, signal);
   }
 
   // ------------------------------------------------------------ 第 3 步：写入提示词并发送
-  const norm = (s) => String(s || "").replace(/\u00a0/g, " ").replace(/\s+/g, " ").trim();
-  function writePrompt(ed, text) {
-    ed.focus();
-    if (ed instanceof HTMLTextAreaElement) {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(ed, text);
-      ed.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-    } else {
-      document.execCommand("selectAll", false, null);
-      document.execCommand("delete", false, null);
-      const ok = document.execCommand("insertText", false, text);
-      if (!ok || norm(ed.innerText).length < text.length * 0.8) {
-        const p = document.createElement("p"); p.textContent = text;
-        ed.replaceChildren(p);
-        ed.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-      }
-    }
-    return norm(ed.value ?? ed.innerText);
-  }
-
-  async function sendPrompt(prompt, signal) {
+  async function sendPrompt(job, signal) {
     const ed = await waitFor(editor, 30000, 400, signal);
-    if (!ed) throw Object.assign(new Error("没找到 Gemini 输入框"), { code: "editor" });
-    const text = norm(prompt);
-    const actual = writePrompt(ed, text);
+    if (!ed) throw Object.assign(new Error(`没找到 ${P.title} 输入框`), { code: "editor" });
+    await P.prepareBeforeSend(job, signal, ctx);
+    const text = norm(job.prompt_single_line || job.prompt);
+    const actual = P.writePrompt(ed, text, ctx);
     const ratio = actual.length / Math.max(1, text.length);
     if (ratio < 0.8 || !actual.startsWith(text.slice(0, 24))) {
       throw Object.assign(new Error(`提示词写入校验失败（${actual.length}/${text.length}）`), { code: "editor" });
@@ -363,7 +304,6 @@
     await sleep(500, signal);
     const before = responses().length;
     realClick(btn);
-    // 确认真的发出去了：出现新回复或开始生成
     const sent = await waitFor(() => responses().length > before || isGenerating(), 15000, 400, signal);
     if (!sent) {
       ed.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true }));
@@ -379,7 +319,12 @@
     for (const sel of S.generatedImage) {
       resp.querySelectorAll(sel).forEach((img) => {
         const key = img.currentSrc || img.src;
-        if (img.tagName === "IMG" && img.complete && img.naturalWidth >= 256 && img.naturalHeight >= 256 && key && !seenImages.has(key) && !img.closest("user-query")) found.add(img);
+        if (
+          img.tagName === "IMG" && img.complete &&
+          img.naturalWidth >= 256 && img.naturalHeight >= 256 &&
+          key && !seenImages.has(key) &&
+          (!P.userMessageSelector || !img.closest(P.userMessageSelector))
+        ) found.add(img);
       });
       if (found.size) break;
     }
@@ -407,8 +352,11 @@
         try {
           if (signal && signal.aborted) return done(reject, abortErr(signal));
           if (!running) return done(reject, Object.assign(new Error("已手动停止"), { code: "stopped" }));
+          const challenge = P.checkChallenge(ctx);
+          if (challenge) return done(reject, Object.assign(new Error(challenge), { code: "challenge", retryable: true }));
           if (Date.now() - t0 > timeoutSec * 1000) return done(reject, Object.assign(new Error(`等待生成图超时（${timeoutSec}s）`), { code: "timeout" }));
-          setStatus(`Gemini 生图中… ${Math.round((Date.now() - t0) / 1000)}s`);
+          const elapsed = Math.round((Date.now() - t0) / 1000);
+          setStatus(`${P.id === "chatgpt" ? "ChatGPT" : "Gemini"} 生图中… ${elapsed}s`);
           const fresh = responses().slice(baseline);
           const last = fresh[fresh.length - 1];
           if (!last) return;
@@ -418,22 +366,30 @@
             return done(reject, Object.assign(new Error(text.slice(0, 200)), { code: "quota", resetAt }));
           }
           const imgs = candidateImages(last);
+          const busyRendering = P.requireIdleBeforeImage && (isGenerating() || P.isImageBusy(last, ctx));
           if (imgs.length) {
-            // 图片集合 2.5 秒内不再变化才算稳定（占位图会被高清图替换）
+            if (busyRendering) {
+              setStatus(`${P.id === "chatgpt" ? "ChatGPT" : "Gemini"} 渲染高清图中… ${elapsed}s`);
+              if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; lastKey = ""; }
+              return;
+            }
             const key = imgs.map((i) => i.currentSrc || i.src).join("|");
             if (key !== lastKey) {
               lastKey = key;
               clearTimeout(stableTimer);
               stableTimer = setTimeout(() => {
+                if (P.requireIdleBeforeImage && (isGenerating() || P.isImageBusy(last, ctx))) {
+                  stableTimer = null; lastKey = ""; return;
+                }
                 const now = candidateImages(last);
                 if (now.length) done(resolve, now);
                 else { stableTimer = null; lastKey = ""; }
-              }, 2500);
+              }, P.imageStableMs || 2500);
             }
             return;
           }
           if (stableTimer) { clearTimeout(stableTimer); stableTimer = null; lastKey = ""; }
-          if (!isGenerating()) {
+          if (!isGenerating() && !P.isImageBusy(last, ctx)) {
             finishedAt = finishedAt || Date.now();
             if (Date.now() - finishedAt > 20000) {
               const code = S.refusalText.test(text) ? "refused" : "no_image";
@@ -453,19 +409,14 @@
         scheduled = true;
         setTimeout(() => { scheduled = false; check(); }, 300);
       });
-      observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "aria-label", "class"] });
+      observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["src", "aria-label", "class", "style"] });
       const tick = setInterval(check, 2000);
       check();
     });
   }
 
-  function upgradeUrl(src) {
-    // googleusercontent 图片地址末尾的 =s1024-xxx / =w800-h600 之类是缩放参数，换成 =s0 取原尺寸
-    return /googleusercontent\.com/.test(src) ? src.replace(/=[swh]\d+[^/?#]*$/, "=s0") : src;
-  }
-
   async function blobToDataUrl(src) {
-    const blob = await (await fetch(src)).blob();
+    const blob = await (await fetch(src, { credentials: "include" })).blob();
     return await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
   }
 
@@ -477,12 +428,11 @@
   }
 
   async function fetchViaBg(url) {
-    const res = await bg({ action: "FETCH_IMAGE", url });
+    const res = await bg({ action: "FETCH_IMAGE", url, referrer: P.referrer });
     if (res && res.success && res.size > 1000) return res;
     throw new Error((res && res.error) || "空响应");
   }
 
-  // 兜底：悬停图片 → 点 Gemini 自带的下载按钮 → 后台截住这次下载拿地址
   async function grabViaDownloadButton(img) {
     const box = S.imageContainer.map((sel) => img.closest(sel)).find(Boolean) || img.parentElement;
     for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "mousemove"]) {
@@ -490,10 +440,10 @@
       img.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
     }
     await sleep(600);
-    const scope = img.closest(S.response.join(",")) || box;
+    const scope = img.closest("article") || img.closest(S.response.join(",")) || box;
     const btn = await waitFor(() => q(S.downloadButton, box) || q(S.downloadButton, scope) || byText(S.downloadText, scope), 4000, 300);
     if (!btn) throw new Error("没找到下载按钮");
-    const captured = bg({ action: "CAPTURE_DOWNLOAD", timeoutMs: 30000 });
+    const captured = bg({ action: "CAPTURE_DOWNLOAD", timeoutMs: 30000, referrer: P.referrer });
     await sleep(150);
     realClick(btn);
     const res = await captured;
@@ -510,17 +460,7 @@
   async function grab(img) {
     const src = img.currentSrc || img.src;
     if (src.startsWith("data:")) return { data_url: src };
-    const attempts = [];
-    if (src.startsWith("blob:")) {
-      // 页面上的 blob 是预览图（如 1126×928），完整尺寸要走官方下载按钮
-      attempts.push(["官方下载按钮", () => grabViaDownloadButton(img)]);
-      attempts.push(["页面 blob（预览尺寸）", async () => ({ dataUrl: await blobToDataUrl(src) })]);
-    } else {
-      const big = upgradeUrl(src);
-      if (big !== src) attempts.push(["原尺寸 =s0", () => fetchViaBg(big)]);
-      attempts.push(["官方下载按钮", () => grabViaDownloadButton(img)]);
-      attempts.push(["页面显示图", () => fetchViaBg(src)]);
-    }
+    const attempts = P.grabAttempts(img, src, ctx);
     for (const [name, fn] of attempts) {
       try {
         const res = await fn();
@@ -536,7 +476,7 @@
   // ------------------------------------------------------------ 选择器热更新
   async function loadSelectors() {
     let res;
-    try { res = await api("/api/selectors"); }
+    try { res = await api(`/api/selectors?provider=${encodeURIComponent(P.id)}`); }
     catch (e) { log(`选择器覆盖加载失败，使用默认：${e.message}`); return; }
     if (res.error) {
       if (selectorsRev !== res.rev) log(`选择器覆盖无效，已忽略：${res.error}`);
@@ -549,7 +489,7 @@
       for (const [k, v] of Object.entries(DEFAULT_SEL)) {
         if (Array.isArray(v)) {
           const extra = Array.isArray(over[k]) ? over[k] : [];
-          next[k] = [...new Set([...extra, ...v])];        // 覆盖项排在前面，默认项继续兜底
+          next[k] = [...new Set([...extra, ...v])];
         } else next[k] = decodeSel(over[k] !== undefined ? over[k] : v);
       }
       for (const [k, v] of Object.entries(over)) if (!(k in DEFAULT_SEL)) next[k] = Array.isArray(v) ? v : decodeSel(v);
@@ -569,7 +509,7 @@
       const area = editor() ? inputArea() : null;
       const resp = responses();
       return {
-        url: location.href, step: currentStep, code: err && err.code, message: err && err.message,
+        provider: P.id, url: location.href, step: currentStep, code: err && err.code, message: err && err.message,
         version: VERSION, time: new Date().toISOString(),
         input_area_html: clip(area && area.outerHTML, 30000),
         last_response_html: clip(resp.length ? resp[resp.length - 1].outerHTML : "", 30000),
@@ -581,22 +521,33 @@
 
   function describe(el) {
     if (!el) return null;
-    const attrs = ["aria-label", "data-test-id", "mattooltip", "role", "type", "aria-pressed", "aria-checked"]
+    const attrs = ["aria-label", "data-test-id", "data-testid", "mattooltip", "role", "type", "aria-pressed", "aria-checked"]
       .map((a) => el.getAttribute(a) ? `${a}="${el.getAttribute(a).slice(0, 60)}"` : "").filter(Boolean).join(" ");
     const cls = typeof el.className === "string" && el.className ? `.${el.className.trim().split(/\s+/).slice(0, 4).join(".")}` : "";
     return `<${el.tagName.toLowerCase()}${cls}${attrs ? " " + attrs : ""}>${el.tagName === "IMG" ? ` ${el.naturalWidth}×${el.naturalHeight}` : ""}`;
   }
   function probe(list, root = document, filter = () => true) {
-    for (const [i, sel] of list.entries()) {
-      for (const el of root.querySelectorAll(sel)) if (visible(el) && filter(el)) return { ok: true, matched: sel, index: i, element: describe(el) };
+    for (const [i, sel] of (list || []).entries()) {
+      try {
+        for (const el of root.querySelectorAll(sel)) if (visible(el) && filter(el)) return { ok: true, matched: sel, index: i, element: describe(el) };
+      } catch (_) {}
     }
     return { ok: false };
   }
 
+  // 传给各站点适配器的统一上下文
+  const ctx = {
+    S, get cfg() { return cfg; },
+    norm, visible, enabled, outsideChat, q, qAll, byText, waitFor, realClick,
+    editor, inputArea, responses, candidateImages,
+    log, sleep, flushLogs, setPending, checkAborted, describe, probe,
+    blobToDataUrl, fetchViaBg, grabViaDownloadButton
+  };
+
   async function diagnose() {
-    log("开始诊断…");
+    log(`开始诊断（${P.id}）…`);
     await loadSelectors();
-    const r = { version: VERSION, url: location.href, time: new Date().toISOString(), lang: document.documentElement.lang, ua: navigator.userAgent, checks: {}, hints: {} };
+    const r = { provider: P.id, version: VERSION, url: location.href, time: new Date().toISOString(), lang: document.documentElement.lang, ua: navigator.userAgent, checks: {}, hints: {} };
     const add = (name, label, res, required) => {
       r.checks[name] = { label, required, ...res };
       log(`${res.ok ? "✔" : required ? "✘" : "·"} ${label}${res.ok ? `：${res.element || res.note || ""}${res.index ? `（第 ${res.index + 1} 候选）` : ""}` : res.note ? `：${res.note}` : "：未找到"}`);
@@ -607,13 +558,7 @@
     add("editor", "输入框", probe(S.editor, document, outsideChat), true);
     const send = probe(S.sendButton);
     add("sendButton", "发送按钮", send.ok ? send : { ok: false, note: "未找到（输入框为空时可能隐藏，属正常）" }, false);
-    const nc = probe(S.newChat); const ncText = !nc.ok && byText(S.newChatText);
-    add("newChat", "新对话按钮", nc.ok ? nc : ncText ? { ok: true, element: describe(ncText), note: "文字匹配" } : { ok: false }, true);
-    const tc = probe(S.tempChat); const tcText = !tc.ok && byText(S.tempChatText);
-    const inChat = responses().length > 0;
-    add("tempChat", "临时对话按钮", tc.ok ? tc : tcText ? { ok: true, element: describe(tcText), note: "文字匹配" }
-      : { ok: false, note: inChat ? "当前在对话页，该按钮只在空白新对话页出现；点「新对话」后再诊断一次" : "空白新对话页上也没找到" }, !inChat);
-    add("tempActive", "当前是否临时对话", { ok: tempActive(), note: tempActive() ? "是" : "否（仅提示）" }, false);
+    P.diagnoseExtras(r, add, ctx);
     add("inputArea", "输入区容器", editor() ? { ok: inputArea() !== document.body, element: describe(inputArea()) } : { ok: false }, true);
     add("uploadMenu", "上传按钮", probe(S.uploadMenuButton), false);
     const fileInputs = [...document.querySelectorAll("input[type='file']")];
@@ -631,15 +576,14 @@
         const dl = probe(S.downloadButton, last);
         add("downloadButton", "下载按钮", dl.ok ? dl : { ok: false, note: "悬停后未找到" }, false);
         r.hints.image_src = (img.currentSrc || img.src).slice(0, 160);
-        r.hints.image_src_upgraded = upgradeUrl(img.currentSrc || img.src).slice(0, 160);
+        r.hints.image_src_upgraded = P.upgradeUrl(img.currentSrc || img.src).slice(0, 160);
       }
     }
-    // 给改选择器用的线索：输入区附近所有按钮、页面上所有 data-test-id
     const area = editor() ? inputArea() : document.body;
     r.hints.input_area_buttons = [...area.querySelectorAll("button, [role='button']")].filter(visible).slice(0, 40).map(describe);
     r.hints.top_buttons = [...document.querySelectorAll("button, a[role='button'], [role='button']")]
       .filter((b) => visible(b) && outsideChat(b) && !area.contains(b)).slice(0, 60).map(describe);
-    r.hints.data_test_ids = [...new Set([...document.querySelectorAll("[data-test-id]")].map((e) => e.getAttribute("data-test-id")))].slice(0, 120);
+    r.hints.data_test_ids = [...new Set([...document.querySelectorAll("[data-test-id], [data-testid]")].map((e) => e.getAttribute("data-test-id") || e.getAttribute("data-testid")))].slice(0, 120);
     r.hints.custom_tags = [...new Set([...document.querySelectorAll("*")].map((e) => e.tagName.toLowerCase()).filter((t) => t.includes("-")))].slice(0, 120);
     r.hints.input_area_html = clip(editor() ? inputArea().outerHTML : "", 20000);
 
@@ -658,20 +602,21 @@
     jobAbort = new AbortController();
     const signal = jobAbort.signal;
     try {
-      ui.current.textContent = `${job.label} · 第 ${job.attempt} 次 · 参考图 ${job.references.length} 张`;
+      ui.current.textContent = `[${P.id}] ${job.label} · 第 ${job.attempt} 次 · 参考图 ${job.references.length} 张`;
       currentStep = "打开新对话"; setStatus("打开新对话");
+      const challenge = P.checkChallenge(ctx);
+      if (challenge) throw Object.assign(new Error(challenge), { code: "challenge", retryable: true });
       await waitFor(editor, 20000, 400, signal);
-      if (resume) await sleep(1500, signal);   // 等页面渲染完，再判断是不是空白页
-      if (resume && resume.phase === "temp_clicked" && isBlankChat()) {
-        // 点完临时对话后页面刷新了：这就是刚开好的临时对话，不再点按钮
-        await waitFor(tempActive, 3000, 300, signal);
-        const st = tempState();
+      if (resume) await sleep(1500, signal);
+      if (resume && resume.phase === "temp_clicked" && P.isBlankChat(ctx)) {
+        await waitFor(() => P.tempActive(ctx), 3000, 300, signal);
+        const st = P.tempState(ctx);
         log(`页面刷新后续做任务 ${job.label}（${st.active ? "临时对话已确认" : `临时对话状态未确认：${st.detail}`}）`);
       } else {
         const tries = resume ? resume.tries || 0 : 0;
         log(resume ? `页面刷新后继续为任务 ${job.label} 打开新对话` : `领取任务 ${job.label}`);
         setPending({ job_id: job.job_id, label: job.label, phase: "opening", tries });
-        await openFreshChat(job, tries, signal);
+        await P.openFreshChat(job, tries, signal, ctx);
         await waitFor(editor, 20000, 400, signal);
       }
       setPending({ job_id: job.job_id, label: job.label, phase: "working" });
@@ -679,8 +624,8 @@
       await uploadReferences(job, signal);
       currentStep = "写入提示词"; setStatus("写入提示词");
       const baseline = responses().length;
-      await sendPrompt(job.prompt_single_line || job.prompt, signal);
-      currentStep = "Gemini 生图中…"; setStatus("Gemini 生图中…");
+      await sendPrompt(job, signal);
+      currentStep = "等待生图"; setStatus("等待生图");
       const imgs = await waitForImages(baseline, job.timeout_sec || 240, signal);
       imgs.forEach((img) => seenImages.add(img.currentSrc || img.src));
       currentStep = "回传图片"; setStatus("回传图片");
@@ -725,9 +670,9 @@
         try {
           let task, resume = null;
           const pending = getPending();
-          if (pending && Date.now() - pending.ts < 10 * 60000) {
+          if (pending && pending.provider === P.id && Date.now() - pending.ts < 10 * 60000) {
             if ((pending.phase === "opening" || pending.phase === "temp_clicked") && (pending.tries || 0) <= 3) {
-              task = await api(`/api/runner/resume/${encodeURIComponent(pending.job_id)}?inline_refs=0`);
+              task = await api(`/api/runner/resume/${encodeURIComponent(pending.job_id)}?provider=${encodeURIComponent(P.id)}&inline_refs=0`);
               clearPending();
               if (task.has_task) resume = { tries: pending.tries || 0, phase: pending.phase };
               else { log(`刷新前的任务 ${pending.label} 已不在执行中，领取新任务`); task = null; }
@@ -737,15 +682,15 @@
               clearPending();
             }
           } else if (pending) clearPending();
-          if (!task) task = await api("/api/runner/next?inline_refs=0");
+          if (!task) task = await api(`/api/runner/next?provider=${encodeURIComponent(P.id)}&inline_refs=0`);
           if (task.selectors_rev !== undefined && task.selectors_rev !== selectorsRev) await loadSelectors();
           if (!task.has_task) {
             if (task.paused) {
               const until = task.paused_until ? `，预计 ${new Date(task.paused_until * 1000).toLocaleTimeString()} 恢复` : "";
               setStatus(`已暂停：${task.reason || ""}${until}`);
             } else {
-              setStatus("队列空闲，等待新任务…");
-              if (!idleNoted) log("队列为空，继续监听");
+              setStatus(`队列空闲（${P.id}），等待新任务…`);
+              if (!idleNoted) log(`队列为空（${P.id}），继续监听`);
             }
             idleNoted = true;
             await sleep(5000);
@@ -753,8 +698,8 @@
           }
           idleNoted = false;
           try { await runJob(task, resume); }
-          catch (err) { await reportFail(task, err); await sleep(err.code === "quota" ? 3000 : 4000); }
-          await sleep(2000);
+          catch (err) { await reportFail(task, err); await sleep(err.code === "quota" || err.code === "challenge" ? 3000 : 4000); }
+          await sleep(P.postJobDelayMs || 2000);
         } catch (err) {
           setStatus("本地服务连接失败，重试中…");
           log(err.message);
@@ -771,7 +716,7 @@
     if (running) return;
     running = true; sessionStorage.setItem(RUN_FLAG, "1");
     ui.toggle.textContent = "停止";
-    api("/api/health").then((h) => log(`插件 v${VERSION} 已连接本地服务 v${h.version}：${h.workspace}`)).catch((e) => log(e.message));
+    api("/api/health").then((h) => log(`插件 v${VERSION} [${P.id}] 已连接本地服务 v${h.version}：${h.workspace}`)).catch((e) => log(e.message));
     loop();
   }
   function stop() {
@@ -799,7 +744,7 @@
     $(".gwb-url").onchange = (e) => { cfg.bridgeUrl = e.target.value.trim(); chrome.storage.local.set({ bridgeUrl: cfg.bridgeUrl }); log(`服务地址：${cfg.bridgeUrl}`); };
     $(".gwb-auto").onchange = (e) => { cfg.autoStart = e.target.checked; chrome.storage.local.set({ autoStart: cfg.autoStart }); };
     loadSelectors();
-    api("/api/runner/selectors/defaults", DEFAULT_SEL).catch(() => {});
+    api(`/api/runner/selectors/defaults?provider=${encodeURIComponent(P.id)}`, DEFAULT_SEL).catch(() => {});
     const wanted = cfg.autoStart || sessionStorage.getItem(RUN_FLAG) === "1" || /[?&]bridge=1/.test(location.search);
     if (wanted) start();
   });
