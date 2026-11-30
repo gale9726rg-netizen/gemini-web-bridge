@@ -83,6 +83,7 @@
       <div class="gwb-row">
         <button class="gwb-diag" title="逐项检测页面元素，报告存到本地并复制到剪贴板">诊断</button>
         <button class="gwb-copy" title="复制面板日志">复制日志</button>
+        <button class="gwb-clear" title="清空当前面板日志并重新开始记录">清空日志</button>
       </div>
       <div class="gwb-row gwb-cfg">
         <input class="gwb-url" spellcheck="false"/>
@@ -110,7 +111,7 @@
     #gwb-hud .gwb-current{color:#8ab4f8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px}
     #gwb-hud .gwb-log{height:150px;overflow:auto;background:#0b0c0e;padding:6px;border-radius:6px;font:11px/1.4 ui-monospace,monospace;color:#9ccc65;white-space:pre-wrap}
     #gwb-hud .gwb-row{display:flex;gap:6px;margin-top:8px;align-items:center}
-    #gwb-hud button{flex:1;padding:6px;border:1px solid #555;background:#26272d;color:#fff;border-radius:6px;cursor:pointer}
+    #gwb-hud button{flex:1;padding:6px;border:1px solid #555;background:#26272d;color:#fff;border-radius:6px;cursor:pointer;white-space:nowrap}
     #gwb-hud .gwb-url{flex:1;background:#0b0c0e;color:#ddd;border:1px solid #444;border-radius:6px;padding:4px 6px;font-size:11px}
     #gwb-hud label{white-space:nowrap;color:#aaa}`;
   document.documentElement.append(style);
@@ -130,6 +131,7 @@
 
   // 面板日志、进度和未上传日志存在 sessionStorage（按标签页隔离），页面整页刷新后自动接上
   const LOG_KEY = "gwb_log", UNSENT_KEY = "gwb_unsent", PENDING_KEY = "gwb_pending", PROG_KEY = "gwb_progress";
+  let logEpoch = 0;
   function renderProgress(prog, persist = true) {
     if (!prog || typeof prog.total !== "number") return;
     const total = Math.max(0, prog.total | 0);
@@ -181,16 +183,27 @@
     try { const savedProg = JSON.parse(sessionStorage.getItem(PROG_KEY) || "null"); if (savedProg) renderProgress(savedProg, false); } catch (_) {}
     if (old) log("—— 页面已刷新，日志已接上 ——");
   })();
+  function clearLogs() {
+    logEpoch += 1;
+    logBuffer.length = 0;
+    ui.log.textContent = "";
+    try {
+      sessionStorage.removeItem(LOG_KEY);
+      sessionStorage.removeItem(UNSENT_KEY);
+    } catch (_) {}
+    log("日志已清空，重新开始记录");
+  }
   async function flushLogs() {
     if (!logBuffer.length) return;
+    const epoch = logEpoch;
     const lines = logBuffer.splice(0, logBuffer.length);
     try {
       const res = await api("/api/runner/log", { lines, version: VERSION, provider: P.id });
       if (res && res.progress) renderProgress(res.progress);
     } catch (_) {
-      logBuffer.unshift(...lines.slice(-300));
+      if (epoch === logEpoch) logBuffer.unshift(...lines.slice(-300));
     }
-    persistLog();
+    if (epoch === logEpoch) persistLog();
   }
   setInterval(flushLogs, 3000);
   window.addEventListener("pagehide", persistLog);
@@ -822,6 +835,7 @@
     try { await navigator.clipboard.writeText(ui.log.textContent); log("日志已复制到剪贴板"); }
     catch (_) { log("复制失败，可直接发 bridge_workspace/logs/ 下的日志文件"); }
   };
+  $(".gwb-clear").onclick = () => clearLogs();
   $(".gwb-skip").onclick = () => {
     if (!currentJob || !jobAbort) return log("当前没有任务");
     log(`正在退回当前任务 ${currentJob.label}…`);

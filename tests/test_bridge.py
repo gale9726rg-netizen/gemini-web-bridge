@@ -191,6 +191,17 @@ def test_quota_parser_js():
     assert out.returncode == 0, out.stdout + out.stderr
 
 
+def test_download_capture_js():
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("没有 node")
+    script = Path(__file__).with_name("download_capture.test.js")
+    out = subprocess.run([node, str(script)], capture_output=True, text=True)
+    assert out.returncode == 0, out.stdout + out.stderr
+
+
 def test_resume_after_page_reload_and_interrupted(client):
     c, tmp = client
     job = _queue_one(c, tmp)

@@ -116,6 +116,7 @@ node tests/download_capture.test.js     # 校验官方下载按钮三路捕获�
 
 ## 更新记录
 
+- **1.0.0**：正式发布 1.0 稳定版。HUD 面板新增「清空日志」按钮（清空面板日志、未上报缓冲与 `sessionStorage` 缓存并重新记录，递增 `logEpoch` 防止在途失败回填）；将 `download_capture.test.js` 纳入 `pytest` 统一回归测试；整合多站点适配（Gemini 默认 / ChatGPT 可选）、实时任务进度条、官方满血原图三路捕获（兼容 `blob:null` 沙箱下载与落盘自动清理）及 SPA 新对话稳定切换，完成真实业务工作流（`Banner更新`）端到端实测验收。
 - **0.4.2**：修复 Gemini 切新对话时误点 `<gem-nav-list-item>` 外层容器导致整页刷新并丢失浏览器 `userActivation` 激活态的问题（优先命中内部 `<a>`/`<button>` 并增加首页入口 SPA 兜底），避免第 2 张起官方 `blob:null` 沙箱下载被 Chrome 静默拦截。
 - **0.4.1**：修复官方下载按钮取图漏捕获问题（兼容 `blob:` 子域名、`data:application/octet-stream`、`ggpht.com`/`googleapis.com` 与延迟填充的 `finalUrl`/`filename`/`mime`，增加 `onChanged` + `downloads.search` 兜底轮询防止 MV3 Service Worker 休眠，点击前等待下载按钮可用）；HUD 面板与服务端新增当前批次实时任务进度条（显示总任务数、已完成数、失败数与百分比，刷新后自动恢复）。
 - **0.4.0**：支持多站点适配（默认仍为 **Gemini**，新增可选 **ChatGPT** `provider="chatgpt"`）：扩展拆分为通用执行引擎 + 站点适配器（`providers/gemini.js`、`providers/chatgpt.js`），按站点隔离队列领取、限额暂停、选择器热更新（`selectors.chatgpt.json`）、日志与诊断；ChatGPT 适配渐进式高清图等待、ProseMirror 输入、自动开启「创建图片」工具及 Cloudflare/登录验证自动暂停保护。
