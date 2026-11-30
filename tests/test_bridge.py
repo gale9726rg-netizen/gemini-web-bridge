@@ -490,3 +490,45 @@ def test_provider_selectors_logs_and_diagnostics_isolated(client):
     c.post("/api/runner/diagnostics", json={"provider": "chatgpt", "summary": "chatgpt ok", "checks": {}})
     assert c.get("/api/diagnostics/latest", params={"provider": "gemini"}).json()["summary"] == "gemini ok"
     assert c.get("/api/diagnostics/latest", params={"provider": "chatgpt"}).json()["summary"] == "chatgpt ok"
+
+
+def test_batch_progress_tracking_and_reset(client):
+    c, tmp = client
+    assert c.get("/api/status").json()["progress"] == {"total": 0, "done": 0, "failed": 0, "running": 0, "queued": 0}
+
+    # 第一批提交 2 个任务
+    batch = c.post("/api/jobs/batch", json=[
+        {"prompt": "p1", "output_dir": str(tmp / "out")},
+        {"prompt": "p2", "output_dir": str(tmp / "out"), "max_attempts": 1},
+    ]).json()
+    st = c.get("/api/status").json()
+    assert st["progress"] == {"total": 2, "done": 0, "failed": 0, "running": 0, "queued": 2}
+
+    # 领取第 1 个任务：total=2, running=1, queued=1
+    t1 = c.get("/api/runner/next").json()
+    assert t1["progress"] == {"total": 2, "done": 0, "failed": 0, "running": 1, "queued": 1}
+
+    # 批次中途追加 1 个任务 -> total 升为 3
+    extra = c.post("/api/jobs", json={"prompt": "p3", "output_dir": str(tmp / "out")}).json()
+    log_res = c.post("/api/runner/log", json={"lines": ["[1] working"]}).json()
+    assert log_res["progress"] == {"total": 3, "done": 0, "failed": 0, "running": 1, "queued": 2}
+
+    # 取消第 3 个任务 -> 从总数中剔除，total 回到 2
+    c.post(f"/api/jobs/{extra['id']}/cancel")
+    assert c.get("/api/status").json()["progress"] == {"total": 2, "done": 0, "failed": 0, "running": 1, "queued": 1}
+
+    # 第 1 个完成 -> done=1/2
+    r1 = c.post("/api/runner/complete", json={"job_id": t1["job_id"], "images": [{"data_url": data_url(PNG)}]}).json()
+    assert r1["progress"] == {"total": 2, "done": 1, "failed": 0, "running": 0, "queued": 1}
+
+    # 第 2 个失败 -> done=1, failed=1, total=2
+    t2 = c.get("/api/runner/next").json()
+    r2 = c.post("/api/runner/fail", json={"job_id": t2["job_id"], "error": "refused", "code": "refused", "retryable": False}).json()
+    assert r2["progress"] == {"total": 2, "done": 1, "failed": 1, "running": 0, "queued": 0}
+
+    # 上一批已全部终态后，再提交新任务自动开启新一批（0/1），不混入历史任务
+    c.post("/api/jobs", json={"prompt": "new batch", "output_dir": str(tmp / "out")})
+    assert c.get("/api/status").json()["progress"] == {"total": 1, "done": 0, "failed": 0, "running": 0, "queued": 1}
+    # ChatGPT 站点进度独立为 0/0
+    assert c.get("/api/status", params={"provider": "chatgpt"}).json()["progress"] == {"total": 0, "done": 0, "failed": 0, "running": 0, "queued": 0}
+    assert batch[0]["id"] != extra["id"]

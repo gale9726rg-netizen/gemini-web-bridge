@@ -49,12 +49,32 @@ window.GWB_PROVIDER = {
 
   async openFreshChat(job, tries, signal, ctx) {
     if (!this.isBlankChat(ctx)) {
-      const btn = ctx.q(ctx.S.newChat, document, ctx.outsideChat) || ctx.byText(ctx.S.newChatText, document, ctx.outsideChat);
+      const rawBtn = ctx.q(ctx.S.newChat, document, ctx.outsideChat) || ctx.byText(ctx.S.newChatText, document, ctx.outsideChat);
+      const btn = (rawBtn && rawBtn.matches("a, button, [role='button']"))
+        ? rawBtn
+        : (rawBtn && rawBtn.querySelector("a, button, [role='button'], [tabindex='0']")) || rawBtn;
       if (btn) {
-        ctx.log("点击「发起新对话」");
+        ctx.log(`点击「发起新对话」${ctx.describe(btn)}`);
         await ctx.flushLogs();
         ctx.realClick(btn);
         await ctx.waitFor(() => this.isBlankChat(ctx), 6000, 300, signal);
+      }
+      if (!this.isBlankChat(ctx)) {
+        const homeBtn = ctx.q(
+          [
+            "[data-test-id='side-nav-sparkle-button'] a",
+            "[data-test-id='side-nav-sparkle-button'] button",
+            "[data-test-id='side-nav-sparkle-button']",
+          ],
+          document,
+          ctx.outsideChat
+        );
+        if (homeBtn && homeBtn !== btn) {
+          ctx.log(`尝试通过首页入口切新对话 ${ctx.describe(homeBtn)}`);
+          await ctx.flushLogs();
+          ctx.realClick(homeBtn);
+          await ctx.waitFor(() => this.isBlankChat(ctx), 4000, 300, signal);
+        }
       }
       if (!this.isBlankChat(ctx)) {
         if (tries < 3) return this.reloadToHome(job, tries + 1, btn ? "点了新对话但页面没变空白" : "没找到「发起新对话」按钮", signal, ctx);

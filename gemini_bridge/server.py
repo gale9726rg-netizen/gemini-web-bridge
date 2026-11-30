@@ -63,10 +63,57 @@ PROVIDER_REFERERS = {
 
 
 def _new_runner_state() -> Dict[str, Any]:
-    return {"paused_until": 0.0, "pause_reason": "", "manual_pause": False, "last_seen": 0.0, "last_log": ""}
+    return {
+        "paused_until": 0.0,
+        "pause_reason": "",
+        "manual_pause": False,
+        "last_seen": 0.0,
+        "last_log": "",
+        "batch_ids": set(),
+    }
+
+
+def _sync_batch_active(provider: str) -> None:
+    """将当前活跃任务纳入本批进度；若上一批已全部终态，则开启新一批计数。"""
+    st = runner_states[provider]
+    active_ids = [j.id for j in store.list(provider=provider) if j.status in {QUEUED, RUNNING}]
+    if not active_ids:
+        return
+    has_prev_active = any(
+        (job := store.get(jid)) is not None and job.status in {QUEUED, RUNNING}
+        for jid in st["batch_ids"]
+    )
+    if not has_prev_active:
+        st["batch_ids"] = set(active_ids)
+    else:
+        st["batch_ids"].update(active_ids)
+
+
+def _provider_progress(provider: str) -> Dict[str, int]:
+    """返回当前批次的任务进度（不含历史已完成的旧批次，也不含已取消任务）。"""
+    _sync_batch_active(provider)
+    st = runner_states[provider]
+    jobs = [
+        job
+        for jid in st["batch_ids"]
+        if (job := store.get(jid)) is not None and job.status != CANCELLED
+    ]
+    done = sum(1 for j in jobs if j.status == DONE)
+    failed = sum(1 for j in jobs if j.status == FAILED)
+    running = sum(1 for j in jobs if j.status == RUNNING)
+    queued = sum(1 for j in jobs if j.status == QUEUED)
+    return {
+        "total": len(jobs),
+        "done": done,
+        "failed": failed,
+        "running": running,
+        "queued": queued,
+    }
 
 
 runner_states: Dict[str, Dict[str, Any]] = {p: _new_runner_state() for p in SUPPORTED_PROVIDERS}
+for _prov in SUPPORTED_PROVIDERS:
+    _sync_batch_active(_prov)
 # 兼容旧引用：默认指向 gemini 的执行器状态
 runner_state = runner_states[DEFAULT_PROVIDER]
 
@@ -284,7 +331,7 @@ def _decode_image(item: ImageIn, provider: str = DEFAULT_PROVIDER) -> bytes:
         path = Path(item.local_path).expanduser()
         if not _is_allowed_local_path(path):
             raise HTTPException(400, "不允许读取该目录的本地文件（可通过 GEMINI_BRIDGE_DOWNLOAD_DIRS 配置允许的下载目录）")
-        if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"}:
+        if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".jfif"}:
             if path.stat().st_size > max_bytes:
                 raise HTTPException(400, f"本地图片超过 {MAX_RESULT_MB} MB 上限")
             data = path.read_bytes()
@@ -381,6 +428,7 @@ def _provider_status(provider: str, now: float) -> Dict[str, Any]:
     paused = st["manual_pause"] or st["paused_until"] > now
     return {
         "counts": store.counts(provider),
+        "progress": _provider_progress(provider),
         "paused": paused,
         "pause_reason": st["pause_reason"] if paused else "",
         "paused_until": st["paused_until"] if st["paused_until"] > now else 0,
@@ -399,6 +447,7 @@ def _status(provider: Optional[str] = None) -> Dict[str, Any]:
     return {
         "provider": target,
         "counts": cur["counts"] if provider else total_counts,
+        "progress": cur["progress"],
         "paused": cur["paused"],
         "pause_reason": cur["pause_reason"],
         "paused_until": cur["paused_until"],
@@ -437,15 +486,22 @@ def workspace_prune(payload: PruneIn) -> dict:
 @app.post("/api/jobs")
 def create_job(payload: JobIn) -> dict:
     job = _validate_job(payload)
-    store.save(job)
+    with store.lock:
+        store.save(job)
+        _sync_batch_active(job.provider)
     return job.public()
 
 
 @app.post("/api/jobs/batch")
 def create_jobs(payload: List[JobIn]) -> List[dict]:
     jobs = [_validate_job(item) for item in payload]   # 先全部校验，避免半批入队
-    for job in jobs:
-        store.save(job)
+    with store.lock:
+        touched_providers = set()
+        for job in jobs:
+            store.save(job)
+            touched_providers.add(job.provider)
+        for prov in touched_providers:
+            _sync_batch_active(prov)
     return [job.public() for job in jobs]
 
 
@@ -480,6 +536,7 @@ def retry_job(job_id: str) -> dict:
             raise HTTPException(404, "任务不存在")
         job.status, job.attempts, job.error, job.error_code, job.started_at, job.finished_at = QUEUED, 0, "", "", 0.0, 0.0
         store.save(job)
+        _sync_batch_active(job.provider)
         return job.public()
 
 
@@ -698,13 +755,14 @@ def runner_log(payload: LogIn) -> dict:
     prov = _norm_provider(payload.provider)
     with store.lock:
         runner_states[prov]["last_seen"] = time.time()
+        progress = _provider_progress(prov)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     prefix = "runner" if prov == DEFAULT_PROVIDER else f"runner-{prov}"
     target = LOG_DIR / f"{prefix}-{time.strftime('%Y%m%d')}.log"
     with log_lock, target.open("a", encoding="utf-8") as fh:
         for line in payload.lines[-500:]:
             fh.write(line.replace("\n", " ")[:2000] + "\n")
-    return {"path": str(target)}
+    return {"path": str(target), "progress": progress}
 
 
 @app.post("/api/runner/diagnostics")

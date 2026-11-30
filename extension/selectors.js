@@ -25,13 +25,17 @@ window.GWB_SELECTORS = {
     "button.stop"
   ],
   newChat: [
+    "[data-test-id='new-chat-button'] a",
     "[data-test-id='new-chat-button'] button",
-    "[data-test-id='new-chat-button']",
+    "[data-test-id='new-chat-button'] [role='button']",
+    "[data-test-id='new-chat-button'] [tabindex='0']",
+    "a[aria-label*='New chat']",
+    "a[aria-label*='发起新对话']",
+    "a[aria-label*='新对话']",
     "button[aria-label*='New chat']",
     "button[aria-label*='发起新对话']",
     "button[aria-label*='新对话']",
-    "a[aria-label*='New chat']",
-    "a[aria-label*='新对话']"
+    "[data-test-id='new-chat-button']"
   ],
   newChatText: /^(new chat|发起新对话|新对话|新聊天)$/i,
   // 只在空白的新对话页出现（先「发起新对话」再点它）；要点里面的 button，不是外层 div 容器

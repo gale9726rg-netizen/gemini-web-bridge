@@ -115,6 +115,8 @@ python -m pytest -q tests      # 不需要浏览器，模拟插件跑完整流�
 
 ## 更新记录
 
+- **0.4.2**：修复 Gemini 切新对话时误点 `<gem-nav-list-item>` 外层容器导致整页刷新并丢失浏览器 `userActivation` 激活态的问题（优先命中内部 `<a>`/`<button>` 并增加首页入口 SPA 兜底），避免第 2 张起官方 `blob:null` 沙箱下载被 Chrome 静默拦截。
+- **0.4.1**：修复官方下载按钮取图漏捕获问题（兼容 `blob:` 子域名、`data:application/octet-stream`、`ggpht.com`/`googleapis.com` 与延迟填充的 `finalUrl`/`filename`/`mime`，增加 `onChanged` + `downloads.search` 兜底轮询防止 MV3 Service Worker 休眠，点击前等待下载按钮可用）；HUD 面板与服务端新增当前批次实时任务进度条（显示总任务数、已完成数、失败数与百分比，刷新后自动恢复）。
 - **0.4.0**：支持多站点适配（默认仍为 **Gemini**，新增可选 **ChatGPT** `provider="chatgpt"`）：扩展拆分为通用执行引擎 + 站点适配器（`providers/gemini.js`、`providers/chatgpt.js`），按站点隔离队列领取、限额暂停、选择器热更新（`selectors.chatgpt.json`）、日志与诊断；ChatGPT 适配渐进式高清图等待、ProseMirror 输入、自动开启「创建图片」工具及 Cloudflare/登录验证自动暂停保护。
 - **0.3.3**：临时对话改为「先到空白新对话页 → 等临时对话按钮 → 点里面的 button（不再误点外层 div）」，点新对话没变空白或按钮没出现时整页跳到 `/app` 重来（最多 3 次）；点临时对话前记下 `temp_clicked`，刷新后不会重复点。官方下载取图：blob 地址会被 Gemini 立刻作废，改为让 Chrome 下载落盘，本地服务按路径读取并删除临时文件；保存日志附带宽高与大小。
 - **0.3.2**：每个任务独立临时对话不怕整页刷新：面板日志和未上传日志存在标签页 sessionStorage，刷新后自动接上；开对话前把任务记下，刷新后凭 `/api/runner/resume/{id}` 续做同一个任务（不重新领、不等锁超时）；若在出图阶段意外刷新，任务以 `interrupted` 退回队列且不计失败次数。

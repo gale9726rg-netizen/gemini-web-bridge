@@ -61,9 +61,19 @@
   const hud = document.createElement("div");
   hud.id = "gwb-hud";
   hud.innerHTML = `
-    <div class="gwb-head"><b>${P.title}</b><span class="gwb-min" title="折叠">—</span></div>
+    <div class="gwb-head"><span class="gwb-head-left"><b>${P.title}</b><span class="gwb-head-badge"></span></span><span class="gwb-min" title="折叠">—</span></div>
     <div class="gwb-body">
       <div class="gwb-status">未启动</div>
+      <div class="gwb-progress">
+        <div class="gwb-progress-head">
+          <span class="gwb-progress-text">任务进度：0 / 0（空闲）</span>
+          <span class="gwb-progress-pct">0%</span>
+        </div>
+        <div class="gwb-progress-track">
+          <div class="gwb-progress-fill"></div>
+          <div class="gwb-progress-fail"></div>
+        </div>
+      </div>
       <div class="gwb-current"></div>
       <div class="gwb-log"></div>
       <div class="gwb-row">
@@ -82,11 +92,21 @@
   const style = document.createElement("style");
   style.textContent = `
     #gwb-hud{position:fixed;right:16px;bottom:16px;width:340px;z-index:2147483647;background:#16171b;color:#e8e8e8;border:1px solid #4c8bf5;border-radius:10px;font:12px/1.45 system-ui,Arial;box-shadow:0 8px 28px #0009}
-    #gwb-hud .gwb-head{display:flex;justify-content:space-between;padding:8px 12px;cursor:move;color:#8ab4f8}
+    #gwb-hud .gwb-head{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;cursor:move;color:#8ab4f8}
+    #gwb-hud .gwb-head-left{display:flex;align-items:center;gap:6px;min-width:0}
+    #gwb-hud .gwb-head-badge{font-size:11px;padding:1px 6px;border-radius:999px;background:#232834;color:#9ccc65;display:none}
+    #gwb-hud .gwb-head-badge.gwb-show{display:inline-block}
     #gwb-hud .gwb-min{cursor:pointer;padding:0 4px}
     #gwb-hud .gwb-body{padding:0 12px 12px}
     #gwb-hud.gwb-collapsed .gwb-body{display:none}
     #gwb-hud .gwb-status{margin:2px 0 4px;font-weight:600}
+    #gwb-hud .gwb-progress{margin:4px 0 6px}
+    #gwb-hud .gwb-progress-head{display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#b8c0cc;margin-bottom:4px}
+    #gwb-hud .gwb-progress-pct{color:#8ab4f8;font-variant-numeric:tabular-nums}
+    #gwb-hud .gwb-progress-track{display:flex;height:7px;background:#26272d;border-radius:999px;overflow:hidden;border:1px solid #32343d}
+    #gwb-hud .gwb-progress-fill{height:100%;width:0%;background:#4c8bf5;transition:width .25s ease,background-color .25s ease}
+    #gwb-hud .gwb-progress-fill.gwb-done{background:#66bb6a}
+    #gwb-hud .gwb-progress-fail{height:100%;width:0%;background:#ef5350;transition:width .25s ease}
     #gwb-hud .gwb-current{color:#8ab4f8;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:6px}
     #gwb-hud .gwb-log{height:150px;overflow:auto;background:#0b0c0e;padding:6px;border-radius:6px;font:11px/1.4 ui-monospace,monospace;color:#9ccc65;white-space:pre-wrap}
     #gwb-hud .gwb-row{display:flex;gap:6px;margin-top:8px;align-items:center}
@@ -96,10 +116,49 @@
   document.documentElement.append(style);
   document.body.append(hud);
   const $ = (sel) => hud.querySelector(sel);
-  const ui = { status: $(".gwb-status"), current: $(".gwb-current"), log: $(".gwb-log"), toggle: $(".gwb-toggle") };
+  const ui = {
+    status: $(".gwb-status"),
+    current: $(".gwb-current"),
+    log: $(".gwb-log"),
+    toggle: $(".gwb-toggle"),
+    badge: $(".gwb-head-badge"),
+    progText: $(".gwb-progress-text"),
+    progPct: $(".gwb-progress-pct"),
+    progFill: $(".gwb-progress-fill"),
+    progFail: $(".gwb-progress-fail"),
+  };
 
-  // 面板日志和未上传日志存在 sessionStorage（按标签页隔离），页面整页刷新后自动接上
-  const LOG_KEY = "gwb_log", UNSENT_KEY = "gwb_unsent", PENDING_KEY = "gwb_pending";
+  // 面板日志、进度和未上传日志存在 sessionStorage（按标签页隔离），页面整页刷新后自动接上
+  const LOG_KEY = "gwb_log", UNSENT_KEY = "gwb_unsent", PENDING_KEY = "gwb_pending", PROG_KEY = "gwb_progress";
+  function renderProgress(prog, persist = true) {
+    if (!prog || typeof prog.total !== "number") return;
+    const total = Math.max(0, prog.total | 0);
+    const done = Math.max(0, Math.min(total, prog.done | 0));
+    const failed = Math.max(0, Math.min(total - done, prog.failed | 0));
+    const remain = Math.max(0, total - done - failed);
+    const donePct = total ? (done / total) * 100 : 0;
+    const failPct = total ? (failed / total) * 100 : 0;
+    const pctText = `${Math.round(donePct)}%`;
+    ui.progFill.style.width = `${donePct.toFixed(1)}%`;
+    ui.progFill.classList.toggle("gwb-done", total > 0 && done === total);
+    ui.progFail.style.width = `${failPct.toFixed(1)}%`;
+    ui.progPct.textContent = pctText;
+    if (total === 0) {
+      ui.progText.textContent = "任务进度：0 / 0（空闲）";
+      ui.badge.classList.remove("gwb-show");
+    } else {
+      const parts = [`任务进度：已完成 ${done} / ${total}`];
+      if (failed > 0) parts.push(`失败 ${failed}`);
+      if (remain > 0) parts.push(`剩余 ${remain}`);
+      else if (failed === 0) parts.push("全部完成");
+      ui.progText.textContent = parts.join(" · ");
+      ui.badge.textContent = `${done}/${total}`;
+      ui.badge.classList.add("gwb-show");
+    }
+    if (persist) {
+      try { sessionStorage.setItem(PROG_KEY, JSON.stringify({ total, done, failed, running: prog.running || 0, queued: prog.queued || 0 })); } catch (_) {}
+    }
+  }
   const persistLog = () => {
     try {
       sessionStorage.setItem(LOG_KEY, ui.log.textContent);
@@ -115,17 +174,22 @@
     logBuffer.push(line);
     persistLog();
   }
-  (() => { // 恢复刷新前的日志
+  (() => { // 恢复刷新前的日志与进度
     const old = sessionStorage.getItem(LOG_KEY);
     if (old) { ui.log.textContent = old; ui.log.scrollTop = ui.log.scrollHeight; }
     try { logBuffer.push(...JSON.parse(sessionStorage.getItem(UNSENT_KEY) || "[]")); } catch (_) {}
+    try { const savedProg = JSON.parse(sessionStorage.getItem(PROG_KEY) || "null"); if (savedProg) renderProgress(savedProg, false); } catch (_) {}
     if (old) log("—— 页面已刷新，日志已接上 ——");
   })();
   async function flushLogs() {
     if (!logBuffer.length) return;
     const lines = logBuffer.splice(0, logBuffer.length);
-    try { await api("/api/runner/log", { lines, version: VERSION, provider: P.id }); }
-    catch (_) { logBuffer.unshift(...lines.slice(-300)); }
+    try {
+      const res = await api("/api/runner/log", { lines, version: VERSION, provider: P.id });
+      if (res && res.progress) renderProgress(res.progress);
+    } catch (_) {
+      logBuffer.unshift(...lines.slice(-300));
+    }
     persistLog();
   }
   setInterval(flushLogs, 3000);
@@ -416,8 +480,19 @@
   }
 
   async function blobToDataUrl(src) {
-    const blob = await (await fetch(src, { credentials: "include" })).blob();
-    return await new Promise((r) => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(blob); });
+    const resp = await fetch(src, { credentials: "include" });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const blob = await resp.blob();
+    if (blob.type && !blob.type.startsWith("image/") && blob.type !== "application/octet-stream") {
+      throw new Error(`返回非图片类型: ${blob.type}`);
+    }
+    if (blob.size < 1000) throw new Error(`图片内容过小（${blob.size} B）`);
+    return await new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result);
+      fr.onerror = () => reject(new Error("读取图片 Blob 失败"));
+      fr.readAsDataURL(blob);
+    });
   }
 
   async function imageSize(dataUrl) {
@@ -435,21 +510,27 @@
 
   async function grabViaDownloadButton(img) {
     const box = S.imageContainer.map((sel) => img.closest(sel)).find(Boolean) || img.parentElement;
+    img.scrollIntoView({ block: "center" });
+    await sleep(250);
     for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "mousemove"]) {
       box.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
       img.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
     }
     await sleep(600);
     const scope = img.closest("article") || img.closest(S.response.join(",")) || box;
-    const btn = await waitFor(() => q(S.downloadButton, box) || q(S.downloadButton, scope) || byText(S.downloadText, scope), 4000, 300);
-    if (!btn) throw new Error("没找到下载按钮");
-    const captured = bg({ action: "CAPTURE_DOWNLOAD", timeoutMs: 30000, referrer: P.referrer });
-    await sleep(150);
+    const btn = await waitFor(
+      () => q(S.downloadButton, box, enabled) || q(S.downloadButton, scope, enabled) || byText(S.downloadText, scope, enabled),
+      8000,
+      300
+    );
+    if (!btn) throw new Error("没找到可用的下载按钮");
+    const captured = bg({ action: "CAPTURE_DOWNLOAD", timeoutMs: 40000, referrer: P.referrer });
+    await sleep(200);
     realClick(btn);
     const res = await captured;
     if (!res || !res.success) throw new Error(`${(res && res.error) || "没有捕获到下载"}${res && res.host ? `（${res.host}）` : ""}`);
     if (res.local_path) {
-      log(`官方下载已落到本机（来源 ${res.host}${res.fetchError ? `，后台直取失败：${res.fetchError}` : ""}），交给本地服务读取`);
+      log(`官方下载已落到本机（来源 ${res.host}${res.fetchError ? `，${res.fetchError}` : ""}），交给本地服务读取`);
       return { localPath: res.local_path };
     }
     if (res.dataUrl) return res;
@@ -585,6 +666,9 @@
       .filter((b) => visible(b) && outsideChat(b) && !area.contains(b)).slice(0, 60).map(describe);
     r.hints.data_test_ids = [...new Set([...document.querySelectorAll("[data-test-id], [data-testid]")].map((e) => e.getAttribute("data-test-id") || e.getAttribute("data-testid")))].slice(0, 120);
     r.hints.custom_tags = [...new Set([...document.querySelectorAll("*")].map((e) => e.tagName.toLowerCase()).filter((t) => t.includes("-")))].slice(0, 120);
+    r.hints.user_activation = navigator.userActivation ? { hasBeenActive: navigator.userActivation.hasBeenActive, isActive: navigator.userActivation.isActive } : null;
+    const ncHost = document.querySelector("[data-test-id='new-chat-button']");
+    if (ncHost) r.hints.new_chat_html = clip(ncHost.outerHTML, 2000);
     r.hints.input_area_html = clip(editor() ? inputArea().outerHTML : "", 20000);
 
     const failed = Object.entries(r.checks).filter(([, c]) => c.required && !c.ok).map(([, c]) => c.label);
@@ -635,10 +719,13 @@
         images.push(await grab(img));
       }
       checkAborted(signal);
+      await flushLogs();
       const res = await api("/api/runner/complete", { job_id: job.job_id, images });
+      if (res && res.progress) renderProgress(res.progress);
       if (res.ignored) log(`⚠ 任务 ${job.label} 已被忽略（服务端状态：${res.status}）`);
       else log(`✔ 已保存：${(res.result_paths || []).join(", ")}${res.result_sizes ? `（${res.result_sizes.join("；")}）` : ""}`);
       clearPending();
+      await flushLogs();
     } finally {
       jobAbort = null;
       currentJob = null;
@@ -653,6 +740,7 @@
       const body = { job_id: job.job_id, error: err.message, code, retryable: err.retryable !== false, step: currentStep, snapshot: snapshot(err) };
       if (err.resetAt) { body.pause_until = err.resetAt / 1000; log(`额度预计 ${new Date(err.resetAt).toLocaleString()} 恢复`); }
       const res = await api("/api/runner/fail", body);
+      if (res && res.progress) renderProgress(res.progress);
       if (res.paused) log(`执行器已暂停：${res.pause_reason}`);
       if (res.snapshot_path) log(`现场已保存：${res.snapshot_path}`);
     } catch (e) { log(`回报失败也失败了：${e.message}`); }
@@ -674,15 +762,18 @@
             if ((pending.phase === "opening" || pending.phase === "temp_clicked") && (pending.tries || 0) <= 3) {
               task = await api(`/api/runner/resume/${encodeURIComponent(pending.job_id)}?provider=${encodeURIComponent(P.id)}&inline_refs=0`);
               clearPending();
+              if (task.progress) renderProgress(task.progress);
               if (task.has_task) resume = { tries: pending.tries || 0, phase: pending.phase };
               else { log(`刷新前的任务 ${pending.label} 已不在执行中，领取新任务`); task = null; }
             } else {
               log(`任务 ${pending.label} 执行中页面被刷新，退回队列（不计失败次数）`);
-              await api("/api/runner/fail", { job_id: pending.job_id, error: "执行中页面被刷新", code: "interrupted", retryable: true });
+              const failRes = await api("/api/runner/fail", { job_id: pending.job_id, error: "执行中页面被刷新", code: "interrupted", retryable: true });
+              if (failRes && failRes.progress) renderProgress(failRes.progress);
               clearPending();
             }
           } else if (pending) clearPending();
           if (!task) task = await api(`/api/runner/next?provider=${encodeURIComponent(P.id)}&inline_refs=0`);
+          if (task && task.progress) renderProgress(task.progress);
           if (task.selectors_rev !== undefined && task.selectors_rev !== selectorsRev) await loadSelectors();
           if (!task.has_task) {
             if (task.paused) {
@@ -744,6 +835,7 @@
     $(".gwb-url").onchange = (e) => { cfg.bridgeUrl = e.target.value.trim(); chrome.storage.local.set({ bridgeUrl: cfg.bridgeUrl }); log(`服务地址：${cfg.bridgeUrl}`); };
     $(".gwb-auto").onchange = (e) => { cfg.autoStart = e.target.checked; chrome.storage.local.set({ autoStart: cfg.autoStart }); };
     loadSelectors();
+    api(`/api/status?provider=${encodeURIComponent(P.id)}`).then((s) => s && s.progress && renderProgress(s.progress)).catch(() => {});
     api(`/api/runner/selectors/defaults?provider=${encodeURIComponent(P.id)}`, DEFAULT_SEL).catch(() => {});
     const wanted = cfg.autoStart || sessionStorage.getItem(RUN_FLAG) === "1" || /[?&]bridge=1/.test(location.search);
     if (wanted) start();
