@@ -73,7 +73,7 @@
   const hud = document.createElement("div");
   hud.id = "gwb-hud";
   hud.innerHTML = `
-    <div class="gwb-head"><span class="gwb-head-left" title="窗口标识：${WORKER_ID}"><b>${P.title}</b><span class="gwb-head-badge"></span><span class="gwb-workers-badge"></span></span><span class="gwb-min" title="折叠">—</span></div>
+    <div class="gwb-head"><span class="gwb-head-left" title="窗口标识：${WORKER_ID}"><b>${P.title}</b><span class="gwb-head-badge"></span><span class="gwb-workers-badge"></span></span><span class="gwb-min" title="向下收起">▾</span></div>
     <div class="gwb-body">
       <div class="gwb-status">未启动</div>
       <div class="gwb-progress">
@@ -239,14 +239,38 @@
   const clearPending = () => sessionStorage.removeItem(PENDING_KEY);
   const setStatus = (s) => { ui.status.textContent = s; };
 
-  $(".gwb-min").onclick = () => hud.classList.toggle("gwb-collapsed");
-  (() => { // 拖动
+  const minBtn = $(".gwb-min");
+  minBtn.onclick = () => {
+    const collapsed = hud.classList.toggle("gwb-collapsed");
+    minBtn.textContent = collapsed ? "▴" : "▾";
+    minBtn.title = collapsed ? "展开" : "向下收起";
+    if (!collapsed) {
+      const r = hud.getBoundingClientRect();
+      if (r.top < 8) {
+        hud.style.bottom = `${Math.max(8, window.innerHeight - r.height - 8)}px`;
+        hud.style.top = "auto";
+      }
+    }
+  };
+  (() => { // 拖动（始终以 bottom 锚定，确保折叠时统一向下收起、展开时向上展开）
     const head = $(".gwb-head");
     head.onmousedown = (e) => {
-      const r = hud.getBoundingClientRect(); const dx = e.clientX - r.left; const dy = e.clientY - r.top;
-      const move = (ev) => { hud.style.left = `${ev.clientX - dx}px`; hud.style.top = `${ev.clientY - dy}px`; hud.style.right = "auto"; hud.style.bottom = "auto"; };
+      if (e.button !== 0 || e.target.closest(".gwb-min")) return;
+      const r = hud.getBoundingClientRect();
+      const dx = e.clientX - r.left;
+      const dy = e.clientY - r.top;
+      const move = (ev) => {
+        const left = Math.max(0, Math.min(window.innerWidth - r.width, ev.clientX - dx));
+        const top = Math.max(0, Math.min(window.innerHeight - r.height, ev.clientY - dy));
+        const bottom = Math.max(0, window.innerHeight - (top + r.height));
+        hud.style.left = `${left}px`;
+        hud.style.bottom = `${bottom}px`;
+        hud.style.right = "auto";
+        hud.style.top = "auto";
+      };
       const up = () => { document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up); };
-      document.addEventListener("mousemove", move); document.addEventListener("mouseup", up);
+      document.addEventListener("mousemove", move);
+      document.addEventListener("mouseup", up);
     };
   })();
 
