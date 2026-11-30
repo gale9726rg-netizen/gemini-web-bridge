@@ -11,14 +11,28 @@
 
 ## 1. 安装（一次）
 
+### 1.1 安装 Python 依赖
+
 ```powershell
 cd D:\AIWorkSpace\通用工具\gemini-web-bridge
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Chrome（或 Ego 等 Chromium 浏览器）→ 扩展程序 → 开启开发者模式 → 加载已解压的扩展 → 选 `extension` 文件夹。
-**旧的 Banner 插件请先停用**，两个同时注入 Gemini 页面会互相抢输入框。
+### 1.2 加载浏览器插件（Chrome / Ego 等 Chromium 浏览器）
+
+1. 在浏览器地址栏输入 `chrome://extensions/` 并回车，打开「扩展程序」管理页。
+2. 打开页面右上角的 **「开发者模式」** 开关。
+3. **停用旧插件**：如果之前装过旧版 Banner 插件（`Banner更新\engine\extension_banner`）或旧版官网分类插件（`罗恩官网分类\engine\extension`），请先关闭它们的开关，避免多个插件同时注入 Gemini 页面互相抢输入框。
+4. 点击左上角 **「加载已解压的扩展程序」**，选中本项目的 `extension` 目录（**注意选到 `extension` 这一层，该目录下直接包含 `manifest.json`**）：
+
+```text
+D:\AIWorkSpace\通用工具\gemini-web-bridge\extension
+```
+
+5. 确认扩展列表中出现 **`Gemini & ChatGPT Web Bridge Runner`**（版本与当前仓库一致，如 `1.0.0`）且开关已启用。
+6. 打开或刷新 `https://gemini.google.com/app`（若使用 ChatGPT 则打开 `https://chatgpt.com/`），页面右下角出现悬浮控制面板即说明加载成功。
+7. **后续更新代码后如何生效**：回到 `chrome://extensions/`，点击该扩展卡片上的 **刷新（↻）** 按钮重载，再刷新已打开的 Gemini / ChatGPT 页面即可，无需删除重装。
 
 ## 2. 每次使用
 
@@ -86,7 +100,7 @@ python -m gemini_bridge prune [--days 30]                 # 清理旧历史任�
 - **参考图上传三连**：粘贴 → 文件选择框 → 拖放，依次尝试，并以输入区出现缩略图为准；上传未完成不会点发送。
 - **等图**：用 MutationObserver 监听页面，出图即响应；图片 2.5 秒不再变化才算定稿，避免抓到占位图。
 - **取原图三级兜底**：① googleusercontent 地址换成 `=s0` 取原尺寸 → ② 点 Gemini 自带的「下载完整尺寸」按钮，通过 `onCreated` + `onChanged` + `downloads.search` 三路截获（兼容 `blob:null` 沙箱下载，落盘读取后自动删除下载目录临时文件）→ ③ 页面显示的图。日志会写明用了哪种方式和图片像素。
-- **日志落盘**：面板日志自动写到 `bridge_workspace/logs/runner-日期.log`；面板「复制日志」可一键复制。
+- **日志落盘与清理**：面板日志自动写到 `bridge_workspace/logs/runner-日期.log`；面板「复制日志」可一键复制，「清空日志」可清理当前面板日志与缓存并重新开始记录（不删历史磁盘日志）。
 - **失败现场**：每次失败把出错步骤、输入区和最后一条回复的 HTML 存到 `bridge_workspace/failures/`，发给开发者即可定位。
 - **刷新不中断**：Gemini 开临时对话会整页刷新，插件刷新后自动续做当前任务，面板日志保留（最多 200 行，按标签页）。
 - **退回当前**：面板上的按钮可把卡住的任务退回队列。
@@ -103,8 +117,8 @@ python -m gemini_bridge prune [--days 30]                 # 清理旧历史任�
 ## 6. 测试
 
 ```powershell
-python -m pytest -q tests               # 不需要浏览器，模拟插件跑完整流程（含进度条追踪、多站点隔离与额度解析）
-node tests/download_capture.test.js     # 校验官方下载按钮三路捕获与域名/MIME 白名单逻辑
+python -m pytest -q tests               # 不需要浏览器，模拟插件跑完整流程（已自动包含进度条、多站点隔离、额度解析与官方下载捕获测试）
+node tests/download_capture.test.js     # 也可单独校验官方下载按钮三路捕获与域名/MIME 白名单逻辑
 ```
 
 ## 7. 示例
