@@ -12,7 +12,7 @@
 ## 1. 安装（一次）
 
 ```powershell
-cd D:\AIWorkSpace\gemini-web-bridge
+cd D:\AIWorkSpace\通用工具\gemini-web-bridge
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
@@ -29,7 +29,7 @@ Chrome（或 Ego 等 Chromium 浏览器）→ 扩展程序 → 开启开发者�
 ```
 
 页面右下角出现「Gemini Web Bridge」或「ChatGPT Web Bridge」面板：点 **开始**（或带 `?bridge=1` 打开、或勾「自动」）。
-插件空闲时每 5 秒问一次队列，有任务就自动执行，页面可以一直开着。
+面板自带**当前批次实时进度条**（显示总任务数、已完成数、失败数与百分比，折叠时标题栏显示 `已完成/总数` 徽章，刷新后自动保持）。插件空闲时每 5 秒问一次队列，有任务就自动执行，页面可以一直开着。
 
 **第一次用 / 页面改版后，先点面板上的「诊断」**：逐项检查输入框、新对话、临时对话、上传、生成图、下载按钮能否定位，
 结果显示在面板里，同时存到 `bridge_workspace/diagnostics/` 并复制到剪贴板。建议先在页面里手动生成一张图再点诊断，这样生成图和下载按钮也能一起检测。
@@ -85,7 +85,7 @@ python -m gemini_bridge prune [--days 30]                 # 清理旧历史任�
 - **拒绝/无图**：回复结束 20 秒仍无图 → 记 `refused` / `no_image`，按次数重试。
 - **参考图上传三连**：粘贴 → 文件选择框 → 拖放，依次尝试，并以输入区出现缩略图为准；上传未完成不会点发送。
 - **等图**：用 MutationObserver 监听页面，出图即响应；图片 2.5 秒不再变化才算定稿，避免抓到占位图。
-- **取原图三级兜底**：① googleusercontent 地址换成 `=s0` 取原尺寸 → ② 点 Gemini 自带的「下载完整尺寸」按钮，插件截住这次下载（不会在下载文件夹留文件）→ ③ 页面显示的图。日志会写明用了哪种方式和图片像素。
+- **取原图三级兜底**：① googleusercontent 地址换成 `=s0` 取原尺寸 → ② 点 Gemini 自带的「下载完整尺寸」按钮，通过 `onCreated` + `onChanged` + `downloads.search` 三路截获（兼容 `blob:null` 沙箱下载，落盘读取后自动删除下载目录临时文件）→ ③ 页面显示的图。日志会写明用了哪种方式和图片像素。
 - **日志落盘**：面板日志自动写到 `bridge_workspace/logs/runner-日期.log`；面板「复制日志」可一键复制。
 - **失败现场**：每次失败把出错步骤、输入区和最后一条回复的 HTML 存到 `bridge_workspace/failures/`，发给开发者即可定位。
 - **刷新不中断**：Gemini 开临时对话会整页刷新，插件刷新后自动续做当前任务，面板日志保留（最多 200 行，按标签页）。
@@ -103,7 +103,8 @@ python -m gemini_bridge prune [--days 30]                 # 清理旧历史任�
 ## 6. 测试
 
 ```powershell
-python -m pytest -q tests      # 不需要浏览器，模拟插件跑完整流程（装了 node 会顺带测额度时间解析）
+python -m pytest -q tests               # 不需要浏览器，模拟插件跑完整流程（含进度条追踪、多站点隔离与额度解析）
+node tests/download_capture.test.js     # 校验官方下载按钮三路捕获与域名/MIME 白名单逻辑
 ```
 
 ## 7. 示例
