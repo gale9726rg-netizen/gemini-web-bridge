@@ -23,16 +23,15 @@ python -m venv .venv
 
 1. 在浏览器地址栏输入 `chrome://extensions/` 并回车，打开「扩展程序」管理页。
 2. 打开页面右上角的 **「开发者模式」** 开关。
-3. **停用旧插件**：如果之前装过旧版 Banner 插件（`Banner更新\engine\extension_banner`）或旧版官网分类插件（`罗恩官网分类\engine\extension`），请先关闭它们的开关，避免多个插件同时注入 Gemini 页面互相抢输入框。
-4. 点击左上角 **「加载已解压的扩展程序」**，选中本项目的 `extension` 目录（**注意选到 `extension` 这一层，该目录下直接包含 `manifest.json`**）：
+3. 点击左上角 **「加载已解压的扩展程序」**，选中本项目的 `extension` 目录（**注意选到 `extension` 这一层，该目录下直接包含 `manifest.json`**）：
 
 ```text
 D:\AIWorkSpace\通用工具\gemini-web-bridge\extension
 ```
 
-5. 确认扩展列表中出现 **`Gemini & ChatGPT Web Bridge Runner`**（版本与当前仓库一致，如 `1.0.0`）且开关已启用。
-6. 打开或刷新 `https://gemini.google.com/app`（若使用 ChatGPT 则打开 `https://chatgpt.com/`），页面右下角出现悬浮控制面板即说明加载成功。
-7. **后续更新代码后如何生效**：回到 `chrome://extensions/`，点击该扩展卡片上的 **刷新（↻）** 按钮重载，再刷新已打开的 Gemini / ChatGPT 页面即可，无需删除重装。
+4. 确认扩展列表中出现 **`Gemini & ChatGPT Web Bridge Runner`**（版本与当前仓库一致，如 `1.0.0`）且开关已启用。
+5. 打开或刷新 `https://gemini.google.com/app`（若使用 ChatGPT 则打开 `https://chatgpt.com/`），页面右下角出现悬浮控制面板即说明加载成功。
+6. **后续更新代码后如何生效**：回到 `chrome://extensions/`，点击该扩展卡片上的 **刷新（↻）** 按钮重载，再刷新已打开的 Gemini / ChatGPT 页面即可，无需删除重装。
 
 ## 2. 每次使用
 
