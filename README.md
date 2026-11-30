@@ -42,7 +42,15 @@ D:\AIWorkSpace\通用工具\gemini-web-bridge\extension
 ```
 
 页面右下角出现「Gemini Web Bridge」或「ChatGPT Web Bridge」面板：点 **开始**（或带 `?bridge=1` 打开、或勾「自动」）。
-面板自带**当前批次实时进度条**（显示总任务数、已完成数、失败数与百分比，折叠时标题栏显示 `已完成/总数` 徽章，刷新后自动保持）。插件空闲时每 5 秒问一次队列，有任务就自动执行，页面可以一直开着。
+面板自带**当前批次实时进度条**（显示总任务数、已完成数、失败数与百分比，折叠时标题栏显示 `已完成/总数` 徽章，多窗口并发时还会显示 `N并发` 徽章，刷新后自动保持）。插件空闲时每 5 秒问一次队列，有任务就自动执行，页面可以一直开着。
+
+### 多账号多窗口并发
+
+支持同时打开多个不同账号的浏览器窗口连到同一个本地服务（`127.0.0.1:8765`），自动并行分担队列任务且**不会重复派发**：
+
+- **推荐方式**：为每个账号建立独立 Chrome 配置文件（Profile），各自加载同一份 `extension` 目录并打开独立可见窗口（避免最小化导致浏览器休眠标签页）；也支持同一 Profile 下多开 `/u/0`、`/u/1` 独立窗口。
+- **自动隔离**：每个窗口自动生成独立 `worker_id`（保存在 `sessionStorage`，刷新不变）。单个账号触发额度用完（`quota`）或验证（`challenge`）时，**只暂停该窗口**，其他账号窗口继续自动消化剩余队列；同 Profile 并发下载通过后台 FIFO 捕获槽队列串行落盘，不互相顶掉、不串图。
+- **按窗口控制**：`python -m gemini_bridge status` 可查看各在线窗口状态；`python -m gemini_bridge pause/resume -p gemini -w <worker_id>` 可单独暂停/恢复指定窗口（不传 `-w` 则作用于整个站点）。
 
 **第一次用 / 页面改版后，先点面板上的「诊断」**：逐项检查输入框、新对话、临时对话、上传、生成图、下载按钮能否定位，
 结果显示在面板里，同时存到 `bridge_workspace/diagnostics/` 并复制到剪贴板。建议先在页面里手动生成一张图再点诊断，这样生成图和下载按钮也能一起检测。
@@ -129,6 +137,7 @@ node tests/download_capture.test.js     # 也可单独校验官方下载按钮�
 
 ## 更新记录
 
+- **1.1.0**：支持多账号多窗口并发执行不重复派发：服务端与扩展引入标签页级 `worker_id`，按窗口隔离 `quota` 限额暂停与 `challenge` 验证暂停（单账号触限不影响其他账号继续消化队列），`status` 新增在线并发窗口统计、HUD 标题栏新增 `N并发` 徽章、`pause/resume` 支持 `-w <worker_id>`；`background.js` 升级为 FIFO 下载捕获槽队列并监听标签页关闭自动释放，同浏览器 Profile 下多窗口并发出图也不会互相顶掉或串图。
 - **1.0.0**：正式发布 1.0 稳定版。HUD 面板新增「清空日志」按钮（清空面板日志、未上报缓冲与 `sessionStorage` 缓存并重新记录，递增 `logEpoch` 防止在途失败回填）；将 `download_capture.test.js` 纳入 `pytest` 统一回归测试；整合多站点适配（Gemini 默认 / ChatGPT 可选）、实时任务进度条、官方满血原图三路捕获（兼容 `blob:null` 沙箱下载与落盘自动清理）及 SPA 新对话稳定切换，完成真实业务工作流（`Banner更新`）端到端实测验收。
 - **0.4.2**：修复 Gemini 切新对话时误点 `<gem-nav-list-item>` 外层容器导致整页刷新并丢失浏览器 `userActivation` 激活态的问题（优先命中内部 `<a>`/`<button>` 并增加首页入口 SPA 兜底），避免第 2 张起官方 `blob:null` 沙箱下载被 Chrome 静默拦截。
 - **0.4.1**：修复官方下载按钮取图漏捕获问题（兼容 `blob:` 子域名、`data:application/octet-stream`、`ggpht.com`/`googleapis.com` 与延迟填充的 `finalUrl`/`filename`/`mime`，增加 `onChanged` + `downloads.search` 兜底轮询防止 MV3 Service Worker 休眠，点击前等待下载按钮可用）；HUD 面板与服务端新增当前批次实时任务进度条（显示总任务数、已完成数、失败数与百分比，刷新后自动恢复）。

@@ -543,3 +543,66 @@ def test_batch_progress_tracking_and_reset(client):
     # ChatGPT 站点进度独立为 0/0
     assert c.get("/api/status", params={"provider": "chatgpt"}).json()["progress"] == {"total": 0, "done": 0, "failed": 0, "running": 0, "queued": 0}
     assert batch[0]["id"] != extra["id"]
+
+
+def test_multi_worker_concurrent_dispatch_and_isolated_pause(client):
+    c, tmp = client
+    jobs = c.post("/api/jobs/batch", json=[
+        {"prompt": "p1", "output_dir": str(tmp / "out"), "output_name": "j1"},
+        {"prompt": "p2", "output_dir": str(tmp / "out"), "output_name": "j2"},
+        {"prompt": "p3", "output_dir": str(tmp / "out"), "output_name": "j3"},
+    ]).json()
+
+    # 两个不同账号窗口并发领取任务：不重复派发
+    t_a = c.get("/api/runner/next", params={"provider": "gemini", "worker_id": "u0_aaa111"}).json()
+    t_b = c.get("/api/runner/next", params={"provider": "gemini", "worker_id": "u1_bbb222"}).json()
+    assert t_a["has_task"] and t_b["has_task"]
+    assert t_a["job_id"] != t_b["job_id"]
+
+    # 窗口 B 不能越权续做窗口 A 正在执行的任务；窗口 A 自己可以续做
+    assert c.get(f"/api/runner/resume/{t_a['job_id']}", params={"provider": "gemini", "worker_id": "u1_bbb222"}).json()["has_task"] is False
+    assert c.get(f"/api/runner/resume/{t_a['job_id']}", params={"provider": "gemini", "worker_id": "u0_aaa111"}).json()["resumed"] is True
+
+    # 状态中可见 2 个并发在线窗口
+    st = c.get("/api/status", params={"provider": "gemini"}).json()
+    assert st["active_workers"] == 2
+    assert set(st["workers"].keys()) == {"u0_aaa111", "u1_bbb222"}
+
+    # 窗口 A 撞限额：任务退回队列且不扣重试次数，仅暂停窗口 A，不暂停站点和其他窗口
+    fail_a = c.post("/api/runner/fail", json={
+        "job_id": t_a["job_id"],
+        "error": "limit resets 07:42",
+        "code": "quota",
+        "pause_sec": 600,
+        "worker_id": "u0_aaa111",
+    }).json()
+    assert fail_a["job_status"] == "queued"
+    assert fail_a["paused"] is True and fail_a["worker_paused"] is True and fail_a["worker_id"] == "u0_aaa111"
+    assert c.get(f"/api/jobs/{t_a['job_id']}").json()["attempts"] == 0
+
+    # 站点本身未暂停；窗口 A 再次轮询显示暂停；窗口 B 完成手头任务后无缝接管其余全部任务
+    st2 = c.get("/api/status", params={"provider": "gemini"}).json()
+    assert st2["paused"] is False
+    assert st2["workers"]["u0_aaa111"]["paused"] is True
+    assert st2["workers"]["u1_bbb222"]["paused"] is False
+
+    poll_a = c.get("/api/runner/next", params={"provider": "gemini", "worker_id": "u0_aaa111"}).json()
+    assert poll_a["has_task"] is False and poll_a["paused"] is True and poll_a["worker_paused"] is True
+
+    c.post("/api/runner/complete", json={"job_id": t_b["job_id"], "images": [{"data_url": data_url(PNG)}], "worker_id": "u1_bbb222"})
+    claimed_by_b = []
+    for _ in range(2):
+        nxt = c.get("/api/runner/next", params={"provider": "gemini", "worker_id": "u1_bbb222"}).json()
+        assert nxt["has_task"]
+        claimed_by_b.append(nxt["job_id"])
+        c.post("/api/runner/complete", json={"job_id": nxt["job_id"], "images": [{"data_url": data_url(PNG)}], "worker_id": "u1_bbb222"})
+    assert set(claimed_by_b) == {t_a["job_id"], jobs[2]["id"]}
+    assert c.get("/api/status", params={"provider": "gemini"}).json()["progress"] == {"total": 3, "done": 3, "failed": 0, "running": 0, "queued": 0}
+
+    # 日志携带 worker_id 前缀，单窗口 resume 恢复窗口 A
+    log_res = c.post("/api/runner/log", json={"lines": ["[1] hello"], "worker_id": "u0_aaa111"}).json()
+    assert log_res["active_workers"] == 2
+    assert "[u0_aaa111] [1] hello" in Path(log_res["path"]).read_text(encoding="utf-8")
+
+    c.post("/api/runner/pause", json={"paused": False, "provider": "gemini", "worker_id": "u0_aaa111"})
+    assert c.get("/api/status", params={"provider": "gemini"}).json()["workers"]["u0_aaa111"]["paused"] is False

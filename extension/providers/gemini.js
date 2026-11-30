@@ -142,12 +142,12 @@ window.GWB_PROVIDER = {
     const attempts = [];
     if (src.startsWith("blob:")) {
       // 页面上的 blob 是预览图（如 1126×928），完整尺寸要走官方下载按钮
-      attempts.push(["官方下载按钮", () => ctx.grabViaDownloadButton(img)]);
+      attempts.push(["官方下载按钮", (signal) => ctx.grabViaDownloadButton(img, signal)]);
       attempts.push(["页面 blob（预览尺寸）", async () => ({ dataUrl: await ctx.blobToDataUrl(src) })]);
     } else {
       const big = this.upgradeUrl(src);
       if (big !== src) attempts.push(["原尺寸 =s0", () => ctx.fetchViaBg(big)]);
-      attempts.push(["官方下载按钮", () => ctx.grabViaDownloadButton(img)]);
+      attempts.push(["官方下载按钮", (signal) => ctx.grabViaDownloadButton(img, signal)]);
       attempts.push(["页面显示图", () => ctx.fetchViaBg(src)]);
     }
     return attempts;

@@ -123,7 +123,9 @@ def main(argv=None) -> int:
     for name in ("retry", "cancel"):
         sub.add_parser(name).add_argument("job_id")
     for name in ("pause", "resume"):
-        sub.add_parser(name).add_argument("-p", "--provider", choices=("gemini", "chatgpt"), help="只暂停/恢复指定站点（不填则全部）")
+        sp = sub.add_parser(name)
+        sp.add_argument("-p", "--provider", choices=("gemini", "chatgpt"), help="只暂停/恢复指定站点（不填则全部）")
+        sp.add_argument("-w", "--worker", dest="worker_id", help="只暂停/恢复指定窗口 worker_id（不填则作用于整个站点）")
     p = sub.add_parser("diag", help="查看最近一次诊断报告")
     p.add_argument("-p", "--provider", choices=("gemini", "chatgpt"))
     p = sub.add_parser("selectors", help="查看选择器覆盖")
@@ -204,9 +206,9 @@ def main(argv=None) -> int:
         elif args.cmd == "cancel":
             _print(client.cancel(args.job_id))
         elif args.cmd == "pause":
-            _print(client.pause(True, provider=args.provider))
+            _print(client.pause(True, provider=args.provider, worker_id=args.worker_id))
         elif args.cmd == "resume":
-            _print(client.pause(False, provider=args.provider))
+            _print(client.pause(False, provider=args.provider, worker_id=args.worker_id))
         elif args.cmd == "diag":
             report = client.latest_diagnostics(args.provider)
             print(f"[*] {report.get('time', '')}  [{report.get('provider', 'gemini')}] 插件 v{report.get('version', '?')}  {report.get('summary', '')}")

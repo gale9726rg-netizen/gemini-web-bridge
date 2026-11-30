@@ -40,6 +40,7 @@ class Job:
     id: str = field(default_factory=lambda: time.strftime("%Y%m%d%H%M%S") + "_" + uuid.uuid4().hex[:6])
     status: str = QUEUED
     attempts: int = 0
+    worker_id: str = ""
     error: str = ""
     error_code: str = ""
     result_paths: List[str] = field(default_factory=list)
@@ -76,6 +77,7 @@ class JobStore:
                 if job.status == RUNNING:
                     job.status = QUEUED
                     job.attempts = max(0, job.attempts - 1)
+                    job.worker_id = ""
                     self._jobs[job.id] = job
                     self.save(job)
                 else:
@@ -116,7 +118,7 @@ class JobStore:
         return result
 
     # ---------- 调度 ----------
-    def claim_next(self, lock_timeout: float, provider: Optional[str] = None) -> Optional[Job]:
+    def claim_next(self, lock_timeout: float, provider: Optional[str] = None, worker_id: str = "") -> Optional[Job]:
         """领取下一个任务；超时未回报的 running 任务视为掉线，按重试上限重新排队或标记失败。"""
         now = time.time()
         with self.lock:
@@ -124,6 +126,7 @@ class JobStore:
                 if provider and job.provider != provider:
                     continue
                 if job.status == RUNNING and now - job.started_at > max(lock_timeout, job.timeout_sec + 60):
+                    job.worker_id = ""
                     if job.attempts >= job.max_attempts:
                         job.status = FAILED
                         job.error = "浏览器端超时未回报，已达最大重试次数"
@@ -139,6 +142,7 @@ class JobStore:
             job = sorted(queued, key=lambda j: (-j.priority, j.attempts, j.created_at))[0]
             job.status = RUNNING
             job.attempts += 1
+            job.worker_id = worker_id
             job.started_at = now
             job.error = ""
             job.error_code = ""

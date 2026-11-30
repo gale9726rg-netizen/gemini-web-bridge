@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Gemini & ChatGPT Web Bridge Runner",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "从本地 Web Bridge 领取任务：在 Gemini（默认）或 ChatGPT 网页端开临时对话、上传参考图、写入提示词、生图并回传原图。",
   "permissions": ["storage", "downloads"],
   "host_permissions": [

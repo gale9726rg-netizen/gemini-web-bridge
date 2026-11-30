@@ -112,10 +112,18 @@ class GeminiBridgeClient:
         params = {"provider": provider} if provider else None
         return self._req("GET", "/api/diagnostics/latest", params=params)
 
-    def pause(self, paused: bool = True, reason: str = "手动暂停", provider: Optional[str] = None) -> Dict[str, Any]:
+    def pause(
+        self,
+        paused: bool = True,
+        reason: str = "手动暂停",
+        provider: Optional[str] = None,
+        worker_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
         body: Dict[str, Any] = {"paused": paused, "reason": reason}
         if provider:
             body["provider"] = provider
+        if worker_id:
+            body["worker_id"] = worker_id
         return self._req("POST", "/api/runner/pause", json=body)
 
     def prune(self, max_age_days: float = 30.0) -> Dict[str, Any]:

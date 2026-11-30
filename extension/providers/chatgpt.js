@@ -178,7 +178,7 @@ window.GWB_PROVIDER = {
 
   grabAttempts(img, src, ctx) {
     const attempts = [];
-    attempts.push(["官方下载按钮", () => ctx.grabViaDownloadButton(img)]);
+    attempts.push(["官方下载按钮", (signal) => ctx.grabViaDownloadButton(img, signal)]);
     if (src.startsWith("https://chatgpt.com/")) {
       attempts.push(["页面同源读取", async () => ({ dataUrl: await ctx.blobToDataUrl(src) })]);
     }

@@ -62,6 +62,16 @@ PROVIDER_REFERERS = {
 }
 
 
+def _new_worker_state() -> Dict[str, Any]:
+    return {
+        "paused_until": 0.0,
+        "pause_reason": "",
+        "manual_pause": False,
+        "last_seen": 0.0,
+        "current_job_id": "",
+    }
+
+
 def _new_runner_state() -> Dict[str, Any]:
     return {
         "paused_until": 0.0,
@@ -70,6 +80,60 @@ def _new_runner_state() -> Dict[str, Any]:
         "last_seen": 0.0,
         "last_log": "",
         "batch_ids": set(),
+        "workers": {},
+    }
+
+
+def _norm_worker_id(worker_id: Optional[str]) -> str:
+    value = (worker_id or "").strip()
+    if not value:
+        return ""
+    return re.sub(r"[^0-9A-Za-z._-]+", "_", value)[:64]
+
+
+def _touch_worker(
+    provider: str,
+    worker_id: str,
+    now: float,
+    job_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    """更新站点及对应窗口（worker_id）的在线心跳。调用方需持有 store.lock。"""
+    st = runner_states[provider]
+    st["last_seen"] = now
+    if not worker_id:
+        return None
+    worker = st["workers"].get(worker_id)
+    if worker is None:
+        worker = _new_worker_state()
+        st["workers"][worker_id] = worker
+    worker["last_seen"] = now
+    if job_id is not None:
+        worker["current_job_id"] = job_id
+    return worker
+
+
+def _prune_stale_workers(provider: str, now: float) -> None:
+    """清理超过 10 分钟未活跃且未处于暂停状态的窗口记录，避免长期运行内存增长。"""
+    workers = runner_states[provider]["workers"]
+    stale = [
+        wid
+        for wid, w in workers.items()
+        if not w["manual_pause"] and w["paused_until"] <= now and now - w["last_seen"] > 600
+    ]
+    for wid in stale:
+        workers.pop(wid, None)
+
+
+def _worker_public(wid: str, w: Dict[str, Any], now: float) -> Dict[str, Any]:
+    paused = w["manual_pause"] or w["paused_until"] > now
+    return {
+        "worker_id": wid,
+        "online": now - w["last_seen"] < 30,
+        "paused": paused,
+        "pause_reason": w["pause_reason"] if paused else "",
+        "paused_until": w["paused_until"] if w["paused_until"] > now else 0,
+        "current_job_id": w["current_job_id"],
+        "last_seen": w["last_seen"],
     }
 
 
@@ -170,6 +234,7 @@ class CompleteIn(BaseModel):
     job_id: str
     images: List[ImageIn]
     log: str = ""
+    worker_id: str = ""
 
 
 class FailIn(BaseModel):
@@ -181,18 +246,21 @@ class FailIn(BaseModel):
     pause_until: Optional[float] = None   # 插件从限额提示里读出的恢复时间（epoch 秒）
     step: str = ""
     snapshot: Optional[Dict[str, Any]] = None
+    worker_id: str = ""
 
 
 class LogIn(BaseModel):
     lines: List[str]
     version: str = ""
     provider: ProviderName = DEFAULT_PROVIDER
+    worker_id: str = ""
 
 
 class PauseIn(BaseModel):
     paused: bool
     reason: str = "手动暂停"
     provider: Optional[ProviderName] = None
+    worker_id: Optional[str] = None
 
 
 class PruneIn(BaseModel):
@@ -424,15 +492,23 @@ def _stamp() -> str:
 
 
 def _provider_status(provider: str, now: float) -> Dict[str, Any]:
+    _prune_stale_workers(provider, now)
     st = runner_states[provider]
     paused = st["manual_pause"] or st["paused_until"] > now
+    workers_map = {wid: _worker_public(wid, w, now) for wid, w in sorted(st["workers"].items())}
+    online_workers = [info for info in workers_map.values() if info["online"]]
+    runner_online = (now - st["last_seen"] < 30) or len(online_workers) > 0
+    active_workers = len(online_workers) if workers_map else (1 if runner_online else 0)
     return {
         "counts": store.counts(provider),
         "progress": _provider_progress(provider),
         "paused": paused,
         "pause_reason": st["pause_reason"] if paused else "",
         "paused_until": st["paused_until"] if st["paused_until"] > now else 0,
-        "runner_online": now - st["last_seen"] < 30,
+        "runner_online": runner_online,
+        "active_workers": active_workers,
+        "online_workers": online_workers,
+        "workers": workers_map,
         "selectors_rev": _selectors_rev(provider),
     }
 
@@ -452,6 +528,9 @@ def _status(provider: Optional[str] = None) -> Dict[str, Any]:
         "pause_reason": cur["pause_reason"],
         "paused_until": cur["paused_until"],
         "runner_online": cur["runner_online"],
+        "active_workers": cur["active_workers"],
+        "online_workers": cur["online_workers"],
+        "workers": cur["workers"],
         "selectors_rev": cur["selectors_rev"],
         "providers": providers,
         "workspace": str(WORKSPACE),
@@ -534,7 +613,7 @@ def retry_job(job_id: str) -> dict:
         job = store.get(job_id)
         if not job:
             raise HTTPException(404, "任务不存在")
-        job.status, job.attempts, job.error, job.error_code, job.started_at, job.finished_at = QUEUED, 0, "", "", 0.0, 0.0
+        job.status, job.attempts, job.worker_id, job.error, job.error_code, job.started_at, job.finished_at = QUEUED, 0, "", "", "", 0.0, 0.0
         store.save(job)
         _sync_batch_active(job.provider)
         return job.public()
@@ -548,6 +627,7 @@ def cancel_job(job_id: str) -> dict:
             raise HTTPException(404, "任务不存在")
         if job.status not in FINAL_STATES:
             job.status = CANCELLED
+            job.worker_id = ""
             job.finished_at = time.time()
             store.save(job)
         return job.public()
@@ -555,38 +635,72 @@ def cancel_job(job_id: str) -> dict:
 
 # ---------------------------------------------------------------- 插件侧
 @app.get("/api/runner/next")
-def runner_next(provider: str = DEFAULT_PROVIDER, inline_refs: bool = True) -> dict:
+def runner_next(
+    provider: str = DEFAULT_PROVIDER,
+    inline_refs: bool = True,
+    worker_id: Optional[str] = None,
+) -> dict:
     prov = _norm_provider(provider)
+    wid = _norm_worker_id(worker_id)
+    now = time.time()
     with store.lock:
-        runner_states[prov]["last_seen"] = time.time()
+        worker = _touch_worker(prov, wid, now, job_id="")
+        worker_paused = bool(worker and (worker["manual_pause"] or worker["paused_until"] > now))
+        worker_reason = worker["pause_reason"] if (worker and worker_paused) else ""
+        worker_until = worker["paused_until"] if (worker and worker["paused_until"] > now) else 0
     current = _status(prov)
     if current["paused"]:
-        return {"has_task": False, "paused": True, "reason": current["pause_reason"], "paused_until": current["paused_until"], **current}
+        return {**current, "has_task": False, "paused": True, "reason": current["pause_reason"], "paused_until": current["paused_until"]}
+    if worker_paused:
+        return {
+            **current,
+            "has_task": False,
+            "paused": True,
+            "worker_paused": True,
+            "worker_id": wid,
+            "reason": worker_reason,
+            "paused_until": worker_until,
+        }
     while True:
-        job = store.claim_next(LOCK_TIMEOUT, provider=prov)
+        job = store.claim_next(LOCK_TIMEOUT, provider=prov, worker_id=wid)
         if not job:
-            return {"has_task": False, "paused": False, **_status(prov)}
+            return {**_status(prov), "has_task": False, "paused": False}
         payload = _task_payload(job, inline_refs=inline_refs)
         if payload is not None:
+            if wid:
+                with store.lock:
+                    _touch_worker(prov, wid, time.time(), job_id=job.id)
             return payload
 
 
 @app.get("/api/runner/resume/{job_id}")
-def runner_resume(job_id: str, provider: Optional[str] = None, inline_refs: bool = True) -> dict:
+def runner_resume(
+    job_id: str,
+    provider: Optional[str] = None,
+    inline_refs: bool = True,
+    worker_id: Optional[str] = None,
+) -> dict:
     """页面刷新（开临时对话时页面可能整页刷新）后，插件凭 job_id 取回刚才那个任务继续做，不用等锁超时。"""
     prov = _norm_provider(provider) if provider else None
+    wid = _norm_worker_id(worker_id)
+    now = time.time()
     with store.lock:
         if prov:
-            runner_states[prov]["last_seen"] = time.time()
+            _touch_worker(prov, wid, now)
         job = store.get(job_id)
         if not job or job.status != RUNNING or (prov and job.provider != prov):
-            return {"has_task": False, "paused": False, "reason": "任务已不在执行中", **_status(prov)}
-        runner_states[job.provider]["last_seen"] = time.time()
-        job.started_at = time.time()      # 续租，避免被当成掉线回收
+            return {**_status(prov), "has_task": False, "paused": False, "reason": "任务已不在执行中"}
+        if wid and job.worker_id and job.worker_id != wid:
+            return {**_status(job.provider), "has_task": False, "paused": False, "reason": "任务正由其他窗口执行"}
+        effective_wid = wid or job.worker_id
+        _touch_worker(job.provider, effective_wid, now, job_id=job.id)
+        job.started_at = now      # 续租，避免被当成掉线回收
+        if effective_wid:
+            job.worker_id = effective_wid
         store.save(job)
     payload = _task_payload(job, inline_refs=inline_refs)
     if payload is None:
-        return {"has_task": False, "paused": False, "reason": "参考图已不存在", **_status(job.provider)}
+        return {**_status(job.provider), "has_task": False, "paused": False, "reason": "参考图已不存在"}
     return {**payload, "resumed": True}
 
 
@@ -653,7 +767,8 @@ def runner_complete(payload: CompleteIn) -> dict:
         if not job:
             raise HTTPException(404, "任务不存在")
         prov = job.provider
-        runner_states[prov]["last_seen"] = time.time()
+        wid = _norm_worker_id(payload.worker_id) or job.worker_id
+        _touch_worker(prov, wid, time.time())
         if job.status in FINAL_STATES:
             return {"success": True, "ignored": True, "status": job.status}
         if job.status != RUNNING:
@@ -679,20 +794,25 @@ def runner_complete(payload: CompleteIn) -> dict:
             final.write_bytes(data)
             paths.append(str(final))
 
+        wid = _norm_worker_id(payload.worker_id) or job.worker_id
+        _touch_worker(prov, wid, time.time(), job_id="")
         job.status, job.result_paths, job.finished_at = DONE, paths, time.time()
         store.save(job)
-    return {"success": True, "job_id": job.id, "result_paths": paths, "result_sizes": sizes, **_status(prov)}
+    return {**_status(prov), "success": True, "job_id": job.id, "result_paths": paths, "result_sizes": sizes}
 
 
 @app.post("/api/runner/fail")
 def runner_fail(payload: FailIn) -> dict:
+    worker_pause_override: Dict[str, Any] = {}
     with store.lock:
         job = store.get(payload.job_id)
         if not job:
             raise HTTPException(404, "任务不存在")
         prov = job.provider
         st = runner_states[prov]
-        st["last_seen"] = time.time()
+        wid = _norm_worker_id(payload.worker_id) or job.worker_id
+        now = time.time()
+        worker = _touch_worker(prov, wid, now, job_id="")
         if job.status != RUNNING:
             return {"ignored": True, "status": job.status}
 
@@ -700,30 +820,48 @@ def runner_fail(payload: FailIn) -> dict:
         if payload.snapshot:
             FAIL_DIR.mkdir(parents=True, exist_ok=True)
             target = FAIL_DIR / f"{_stamp()}_{job.id}_a{job.attempts}_{_safe_name(payload.code)}.json"
-            record = {"job_id": job.id, "provider": prov, "output_name": job.output_name, "attempt": job.attempts, "code": payload.code,
+            record = {"job_id": job.id, "provider": prov, "worker_id": wid, "output_name": job.output_name, "attempt": job.attempts, "code": payload.code,
                       "step": payload.step, "error": payload.error, "prompt": job.prompt, "snapshot": payload.snapshot}
             target.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
             snapshot_path = str(target)
 
         job.error, job.error_code = payload.error[:2000], payload.code
+        job.worker_id = ""
         label = "ChatGPT" if prov == "chatgpt" else "Gemini"
+        pause_target = worker if worker is not None else st
+        scope_tag = f" [{wid}]" if wid else ""
         if payload.code == "quota":
-            # 额度用完不算失败次数：任务回队列，仅暂停当前站点执行器到给出的恢复时间
+            # 额度用完不算失败次数：任务回队列；有 worker_id 时仅暂停该窗口，不影响其他账号并发继续执行
             job.attempts = max(0, job.attempts - 1)
             job.status = QUEUED
-            now = time.time()
             if payload.pause_until and now < payload.pause_until < now + MAX_QUOTA_PAUSE:
                 until, how = payload.pause_until + 60, f"按 {label} 提示的恢复时间"
             else:
                 until, how = now + (payload.pause_sec or QUOTA_PAUSE_SEC), "未读到恢复时间，按默认时长"
-            st["paused_until"] = until
-            st["pause_reason"] = f"{label} 生图额度已用完（{how}，{time.strftime('%m-%d %H:%M', time.localtime(until))} 恢复）：" + payload.error[:160]
+            pause_target["paused_until"] = until
+            pause_target["pause_reason"] = f"{label}{scope_tag} 生图额度已用完（{how}，{time.strftime('%m-%d %H:%M', time.localtime(until))} 恢复）：" + payload.error[:160]
+            if worker is not None:
+                worker_pause_override = {
+                    "paused": True,
+                    "worker_paused": True,
+                    "worker_id": wid,
+                    "pause_reason": pause_target["pause_reason"],
+                    "paused_until": until,
+                }
         elif payload.code == "challenge":
-            # 触发人机校验或登录失效：不尝试绕过，任务退回队列并暂停当前站点等待人工处理
+            # 触发人机校验或登录失效：不尝试绕过，任务退回队列；有 worker_id 时仅暂停该窗口等待人工处理
             job.attempts = max(0, job.attempts - 1)
             job.status = QUEUED
-            st["manual_pause"] = True
-            st["pause_reason"] = f"{label} 需要人工完成验证/登录，完成后请执行 resume：" + payload.error[:160]
+            pause_target["manual_pause"] = True
+            pause_target["pause_reason"] = f"{label}{scope_tag} 需要人工完成验证/登录，完成后请执行 resume：" + payload.error[:160]
+            if worker is not None:
+                worker_pause_override = {
+                    "paused": True,
+                    "worker_paused": True,
+                    "worker_id": wid,
+                    "pause_reason": pause_target["pause_reason"],
+                    "paused_until": 0,
+                }
         elif payload.code == "interrupted":
             # 页面意外刷新导致中断：不算失败次数，直接回队列
             job.attempts = max(0, job.attempts - 1)
@@ -734,7 +872,7 @@ def runner_fail(payload: FailIn) -> dict:
             job.status, job.finished_at = FAILED, time.time()
         store.save(job)
         job_status = job.status
-    return {"job_status": job_status, "snapshot_path": snapshot_path, **_status(prov)}
+    return {**_status(prov), "job_status": job_status, "snapshot_path": snapshot_path, **worker_pause_override}
 
 
 @app.get("/api/selectors")
@@ -753,16 +891,23 @@ def save_default_selectors(payload: Dict[str, Any], provider: str = DEFAULT_PROV
 @app.post("/api/runner/log")
 def runner_log(payload: LogIn) -> dict:
     prov = _norm_provider(payload.provider)
+    wid = _norm_worker_id(payload.worker_id)
+    now = time.time()
     with store.lock:
-        runner_states[prov]["last_seen"] = time.time()
-        progress = _provider_progress(prov)
+        _touch_worker(prov, wid, now)
+        prov_status = _provider_status(prov, now)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     prefix = "runner" if prov == DEFAULT_PROVIDER else f"runner-{prov}"
     target = LOG_DIR / f"{prefix}-{time.strftime('%Y%m%d')}.log"
+    tag_prefix = f"[{wid}] " if wid else ""
     with log_lock, target.open("a", encoding="utf-8") as fh:
         for line in payload.lines[-500:]:
-            fh.write(line.replace("\n", " ")[:2000] + "\n")
-    return {"path": str(target), "progress": progress}
+            fh.write(tag_prefix + line.replace("\n", " ")[:2000] + "\n")
+    return {
+        "path": str(target),
+        "progress": prov_status["progress"],
+        "active_workers": prov_status["active_workers"],
+    }
 
 
 @app.post("/api/runner/diagnostics")
@@ -796,13 +941,31 @@ def latest_diagnostics(provider: Optional[str] = None) -> dict:
 @app.post("/api/runner/pause")
 def runner_pause(payload: PauseIn) -> dict:
     targets = [_norm_provider(payload.provider)] if payload.provider else list(SUPPORTED_PROVIDERS)
+    wid = _norm_worker_id(payload.worker_id)
+    now = time.time()
     with store.lock:
         for prov in targets:
             st = runner_states[prov]
-            st["manual_pause"] = payload.paused
-            st["pause_reason"] = payload.reason if payload.paused else ""
-            if not payload.paused:
-                st["paused_until"] = 0.0
+            if wid:
+                worker = st["workers"].get(wid)
+                if worker is None:
+                    worker = _new_worker_state()
+                    worker["last_seen"] = now
+                    st["workers"][wid] = worker
+                worker["manual_pause"] = payload.paused
+                worker["pause_reason"] = payload.reason if payload.paused else ""
+                if not payload.paused:
+                    worker["paused_until"] = 0.0
+            else:
+                st["manual_pause"] = payload.paused
+                st["pause_reason"] = payload.reason if payload.paused else ""
+                if not payload.paused:
+                    st["paused_until"] = 0.0
+                    # 站点级 resume 一并解除该站点下各窗口的暂停状态
+                    for worker in st["workers"].values():
+                        worker["manual_pause"] = False
+                        worker["pause_reason"] = ""
+                        worker["paused_until"] = 0.0
     return _status(payload.provider)
 
 

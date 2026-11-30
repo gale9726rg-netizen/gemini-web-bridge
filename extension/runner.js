@@ -18,6 +18,18 @@
   let selectorsRev = null;
   const DEFAULTS = { bridgeUrl: "http://127.0.0.1:8765", autoStart: false, strictTemporary: false };
   const RUN_FLAG = "gwb_running";           // sessionStorage：页面刷新后自动续跑
+  const WORKER_KEY = "gwb_worker_id";       // sessionStorage：按标签页隔离的窗口标识（多账号并发隔离）
+  const WORKER_ID = (() => {
+    try {
+      const saved = sessionStorage.getItem(WORKER_KEY);
+      if (saved) return saved;
+    } catch (_) {}
+    const um = location.pathname.match(/^\/u\/(\d+)\//);
+    const prefix = um ? `u${um[1]}` : P.id.slice(0, 3);
+    const id = `${prefix}_${Math.random().toString(16).slice(2, 8)}`;
+    try { sessionStorage.setItem(WORKER_KEY, id); } catch (_) {}
+    return id;
+  })();
   const abortErr = (signal) => (signal && signal.reason) || Object.assign(new Error("手动退回"), { code: "manual", retryable: true });
   const checkAborted = (signal) => { if (signal && signal.aborted) throw abortErr(signal); };
   function sleep(ms, signal) {
@@ -61,7 +73,7 @@
   const hud = document.createElement("div");
   hud.id = "gwb-hud";
   hud.innerHTML = `
-    <div class="gwb-head"><span class="gwb-head-left"><b>${P.title}</b><span class="gwb-head-badge"></span></span><span class="gwb-min" title="折叠">—</span></div>
+    <div class="gwb-head"><span class="gwb-head-left" title="窗口标识：${WORKER_ID}"><b>${P.title}</b><span class="gwb-head-badge"></span><span class="gwb-workers-badge"></span></span><span class="gwb-min" title="折叠">—</span></div>
     <div class="gwb-body">
       <div class="gwb-status">未启动</div>
       <div class="gwb-progress">
@@ -97,6 +109,8 @@
     #gwb-hud .gwb-head-left{display:flex;align-items:center;gap:6px;min-width:0}
     #gwb-hud .gwb-head-badge{font-size:11px;padding:1px 6px;border-radius:999px;background:#232834;color:#9ccc65;display:none}
     #gwb-hud .gwb-head-badge.gwb-show{display:inline-block}
+    #gwb-hud .gwb-workers-badge{font-size:11px;padding:1px 6px;border-radius:999px;background:#1f2d3d;color:#64b5f6;display:none}
+    #gwb-hud .gwb-workers-badge.gwb-show{display:inline-block}
     #gwb-hud .gwb-min{cursor:pointer;padding:0 4px}
     #gwb-hud .gwb-body{padding:0 12px 12px}
     #gwb-hud.gwb-collapsed .gwb-body{display:none}
@@ -123,6 +137,7 @@
     log: $(".gwb-log"),
     toggle: $(".gwb-toggle"),
     badge: $(".gwb-head-badge"),
+    workersBadge: $(".gwb-workers-badge"),
     progText: $(".gwb-progress-text"),
     progPct: $(".gwb-progress-pct"),
     progFill: $(".gwb-progress-fill"),
@@ -159,6 +174,16 @@
     }
     if (persist) {
       try { sessionStorage.setItem(PROG_KEY, JSON.stringify({ total, done, failed, running: prog.running || 0, queued: prog.queued || 0 })); } catch (_) {}
+    }
+  }
+  function syncStatusMeta(res) {
+    if (!res) return;
+    if (res.progress) renderProgress(res.progress);
+    if (typeof res.active_workers === "number") {
+      const n = Math.max(0, res.active_workers | 0);
+      ui.workersBadge.textContent = `${n}并发`;
+      ui.workersBadge.title = `当前站点在线 ${n} 个并发窗口（本窗口：${WORKER_ID}）`;
+      ui.workersBadge.classList.toggle("gwb-show", n > 1);
     }
   }
   const persistLog = () => {
@@ -198,8 +223,8 @@
     const epoch = logEpoch;
     const lines = logBuffer.splice(0, logBuffer.length);
     try {
-      const res = await api("/api/runner/log", { lines, version: VERSION, provider: P.id });
-      if (res && res.progress) renderProgress(res.progress);
+      const res = await api("/api/runner/log", { lines, version: VERSION, provider: P.id, worker_id: WORKER_ID });
+      syncStatusMeta(res);
     } catch (_) {
       if (epoch === logEpoch) logBuffer.unshift(...lines.slice(-300));
     }
@@ -521,48 +546,69 @@
     throw new Error((res && res.error) || "空响应");
   }
 
-  async function grabViaDownloadButton(img) {
+  async function grabViaDownloadButton(img, signal) {
     const box = S.imageContainer.map((sel) => img.closest(sel)).find(Boolean) || img.parentElement;
+    const triggerHover = () => {
+      for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "mousemove"]) {
+        box.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+        img.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+      }
+    };
     img.scrollIntoView({ block: "center" });
-    await sleep(250);
-    for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "mousemove"]) {
-      box.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
-      img.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
-    }
-    await sleep(600);
+    await sleep(250, signal);
+    triggerHover();
+    await sleep(600, signal);
     const scope = img.closest("article") || img.closest(S.response.join(",")) || box;
-    const btn = await waitFor(
+    let btn = await waitFor(
       () => q(S.downloadButton, box, enabled) || q(S.downloadButton, scope, enabled) || byText(S.downloadText, scope, enabled),
       8000,
-      300
+      300,
+      signal
     );
     if (!btn) throw new Error("没找到可用的下载按钮");
-    const captured = bg({ action: "CAPTURE_DOWNLOAD", timeoutMs: 40000, referrer: P.referrer });
-    await sleep(200);
-    realClick(btn);
-    const res = await captured;
-    if (!res || !res.success) throw new Error(`${(res && res.error) || "没有捕获到下载"}${res && res.host ? `（${res.host}）` : ""}`);
-    if (res.local_path) {
-      log(`官方下载已落到本机（来源 ${res.host}${res.fetchError ? `，${res.fetchError}` : ""}），交给本地服务读取`);
-      return { localPath: res.local_path };
+    // 先排队申请下载捕获槽，再点下载按钮：同 Profile 多窗口并发时不会互相顶掉或串图
+    const slot = await bg({ action: "ACQUIRE_DOWNLOAD_SLOT", referrer: P.referrer });
+    if (!slot || !slot.success || !slot.token) {
+      throw new Error((slot && slot.error) || "获取下载捕获槽失败");
     }
-    if (res.dataUrl) return res;
-    if (res.url && res.url.startsWith("data:")) return { dataUrl: res.url };
-    throw new Error(`下载地址无法读取（${res.host}）`);
+    let waiting = false;
+    try {
+      checkAborted(signal);
+      triggerHover();
+      await sleep(150, signal);
+      btn = q(S.downloadButton, box, enabled) || q(S.downloadButton, scope, enabled) || byText(S.downloadText, scope, enabled) || btn;
+      realClick(btn);
+      waiting = true;
+      const res = await bg({ action: "WAIT_DOWNLOAD_RESULT", token: slot.token, timeoutMs: 40000 });
+      if (!res || !res.success) throw new Error(`${(res && res.error) || "没有捕获到下载"}${res && res.host ? `（${res.host}）` : ""}`);
+      if (res.local_path) {
+        log(`官方下载已落到本机（来源 ${res.host}${res.fetchError ? `，${res.fetchError}` : ""}），交给本地服务读取`);
+        return { localPath: res.local_path };
+      }
+      if (res.dataUrl) return res;
+      if (res.url && res.url.startsWith("data:")) return { dataUrl: res.url };
+      throw new Error(`下载地址无法读取（${res.host}）`);
+    } finally {
+      if (!waiting) bg({ action: "RELEASE_DOWNLOAD_SLOT", token: slot.token }).catch(() => {});
+    }
   }
 
-  async function grab(img) {
+  async function grab(img, signal) {
     const src = img.currentSrc || img.src;
     if (src.startsWith("data:")) return { data_url: src };
     const attempts = P.grabAttempts(img, src, ctx);
     for (const [name, fn] of attempts) {
+      checkAborted(signal);
       try {
-        const res = await fn();
+        const res = await fn(signal);
         if (res.localPath) return { local_path: res.localPath, method: name };
         const dims = await imageSize(res.dataUrl);
         log(`已取回图片 ${dims}，${Math.round((res.size || res.dataUrl.length * 0.75) / 1024)} KB（${name}）`);
         return { data_url: res.dataUrl, method: name, size: dims };
-      } catch (e) { log(`取图「${name}」失败：${e.message}`); }
+      } catch (e) {
+        if (signal && signal.aborted) throw e;
+        log(`取图「${name}」失败：${e.message}`);
+      }
     }
     return { url: src };   // 最后兜底：交给本地服务去下载
   }
@@ -641,7 +687,7 @@
   async function diagnose() {
     log(`开始诊断（${P.id}）…`);
     await loadSelectors();
-    const r = { provider: P.id, version: VERSION, url: location.href, time: new Date().toISOString(), lang: document.documentElement.lang, ua: navigator.userAgent, checks: {}, hints: {} };
+    const r = { provider: P.id, worker_id: WORKER_ID, version: VERSION, url: location.href, time: new Date().toISOString(), lang: document.documentElement.lang, ua: navigator.userAgent, checks: {}, hints: {} };
     const add = (name, label, res, required) => {
       r.checks[name] = { label, required, ...res };
       log(`${res.ok ? "✔" : required ? "✘" : "·"} ${label}${res.ok ? `：${res.element || res.note || ""}${res.index ? `（第 ${res.index + 1} 候选）` : ""}` : res.note ? `：${res.note}` : "：未找到"}`);
@@ -729,12 +775,12 @@
       const images = [];
       for (const img of imgs) {
         checkAborted(signal);
-        images.push(await grab(img));
+        images.push(await grab(img, signal));
       }
       checkAborted(signal);
       await flushLogs();
-      const res = await api("/api/runner/complete", { job_id: job.job_id, images });
-      if (res && res.progress) renderProgress(res.progress);
+      const res = await api("/api/runner/complete", { job_id: job.job_id, images, worker_id: WORKER_ID });
+      syncStatusMeta(res);
       if (res.ignored) log(`⚠ 任务 ${job.label} 已被忽略（服务端状态：${res.status}）`);
       else log(`✔ 已保存：${(res.result_paths || []).join(", ")}${res.result_sizes ? `（${res.result_sizes.join("；")}）` : ""}`);
       clearPending();
@@ -750,11 +796,11 @@
     const code = err.code || "error";
     log(`✘ ${code}：${err.message}`);
     try {
-      const body = { job_id: job.job_id, error: err.message, code, retryable: err.retryable !== false, step: currentStep, snapshot: snapshot(err) };
+      const body = { job_id: job.job_id, error: err.message, code, retryable: err.retryable !== false, step: currentStep, snapshot: snapshot(err), worker_id: WORKER_ID };
       if (err.resetAt) { body.pause_until = err.resetAt / 1000; log(`额度预计 ${new Date(err.resetAt).toLocaleString()} 恢复`); }
       const res = await api("/api/runner/fail", body);
-      if (res && res.progress) renderProgress(res.progress);
-      if (res.paused) log(`执行器已暂停：${res.pause_reason}`);
+      syncStatusMeta(res);
+      if (res.paused) log(`${res.worker_paused ? "本窗口已暂停（不影响其他账号）" : "执行器已暂停"}：${res.pause_reason}`);
       if (res.snapshot_path) log(`现场已保存：${res.snapshot_path}`);
     } catch (e) { log(`回报失败也失败了：${e.message}`); }
     currentJob = null;
@@ -773,25 +819,25 @@
           const pending = getPending();
           if (pending && pending.provider === P.id && Date.now() - pending.ts < 10 * 60000) {
             if ((pending.phase === "opening" || pending.phase === "temp_clicked") && (pending.tries || 0) <= 3) {
-              task = await api(`/api/runner/resume/${encodeURIComponent(pending.job_id)}?provider=${encodeURIComponent(P.id)}&inline_refs=0`);
+              task = await api(`/api/runner/resume/${encodeURIComponent(pending.job_id)}?provider=${encodeURIComponent(P.id)}&inline_refs=0&worker_id=${encodeURIComponent(WORKER_ID)}`);
               clearPending();
-              if (task.progress) renderProgress(task.progress);
+              syncStatusMeta(task);
               if (task.has_task) resume = { tries: pending.tries || 0, phase: pending.phase };
               else { log(`刷新前的任务 ${pending.label} 已不在执行中，领取新任务`); task = null; }
             } else {
               log(`任务 ${pending.label} 执行中页面被刷新，退回队列（不计失败次数）`);
-              const failRes = await api("/api/runner/fail", { job_id: pending.job_id, error: "执行中页面被刷新", code: "interrupted", retryable: true });
-              if (failRes && failRes.progress) renderProgress(failRes.progress);
+              const failRes = await api("/api/runner/fail", { job_id: pending.job_id, error: "执行中页面被刷新", code: "interrupted", retryable: true, worker_id: WORKER_ID });
+              syncStatusMeta(failRes);
               clearPending();
             }
           } else if (pending) clearPending();
-          if (!task) task = await api(`/api/runner/next?provider=${encodeURIComponent(P.id)}&inline_refs=0`);
-          if (task && task.progress) renderProgress(task.progress);
+          if (!task) task = await api(`/api/runner/next?provider=${encodeURIComponent(P.id)}&inline_refs=0&worker_id=${encodeURIComponent(WORKER_ID)}`);
+          syncStatusMeta(task);
           if (task.selectors_rev !== undefined && task.selectors_rev !== selectorsRev) await loadSelectors();
           if (!task.has_task) {
             if (task.paused) {
               const until = task.paused_until ? `，预计 ${new Date(task.paused_until * 1000).toLocaleTimeString()} 恢复` : "";
-              setStatus(`已暂停：${task.reason || ""}${until}`);
+              setStatus(`${task.worker_paused ? "本窗口已暂停" : "已暂停"}：${task.reason || ""}${until}`);
             } else {
               setStatus(`队列空闲（${P.id}），等待新任务…`);
               if (!idleNoted) log(`队列为空（${P.id}），继续监听`);
@@ -820,7 +866,7 @@
     if (running) return;
     running = true; sessionStorage.setItem(RUN_FLAG, "1");
     ui.toggle.textContent = "停止";
-    api("/api/health").then((h) => log(`插件 v${VERSION} [${P.id}] 已连接本地服务 v${h.version}：${h.workspace}`)).catch((e) => log(e.message));
+    api("/api/health").then((h) => log(`插件 v${VERSION} [${P.id}/${WORKER_ID}] 已连接本地服务 v${h.version}：${h.workspace}`)).catch((e) => log(e.message));
     loop();
   }
   function stop() {
@@ -849,7 +895,7 @@
     $(".gwb-url").onchange = (e) => { cfg.bridgeUrl = e.target.value.trim(); chrome.storage.local.set({ bridgeUrl: cfg.bridgeUrl }); log(`服务地址：${cfg.bridgeUrl}`); };
     $(".gwb-auto").onchange = (e) => { cfg.autoStart = e.target.checked; chrome.storage.local.set({ autoStart: cfg.autoStart }); };
     loadSelectors();
-    api(`/api/status?provider=${encodeURIComponent(P.id)}`).then((s) => s && s.progress && renderProgress(s.progress)).catch(() => {});
+    api(`/api/status?provider=${encodeURIComponent(P.id)}`).then((s) => syncStatusMeta(s)).catch(() => {});
     api(`/api/runner/selectors/defaults?provider=${encodeURIComponent(P.id)}`, DEFAULT_SEL).catch(() => {});
     const wanted = cfg.autoStart || sessionStorage.getItem(RUN_FLAG) === "1" || /[?&]bridge=1/.test(location.search);
     if (wanted) start();

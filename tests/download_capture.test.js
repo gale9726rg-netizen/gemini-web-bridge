@@ -9,6 +9,7 @@ function createHarness() {
   const onCreatedListeners = [];
   const onChangedListeners = [];
   const onMessageListeners = [];
+  const onTabRemovedListeners = [];
   const downloads = new Map();
   const erased = [];
 
@@ -17,6 +18,11 @@ function createHarness() {
       lastError: null,
       onMessage: {
         addListener(fn) { onMessageListeners.push(fn); },
+      },
+    },
+    tabs: {
+      onRemoved: {
+        addListener(fn) { onTabRemovedListeners.push(fn); },
       },
     },
     downloads: {
@@ -60,16 +66,23 @@ function createHarness() {
   };
   vm.runInNewContext(bgCode, sandbox, { filename: "background.js" });
 
-  const startCapture = (timeoutMs = 2500) =>
+  const sendMsg = (msg, tabId = 1) =>
     new Promise((resolve) => {
-      onMessageListeners[0]({ action: "CAPTURE_DOWNLOAD", timeoutMs, referrer: "https://gemini.google.com/" }, {}, resolve);
+      onMessageListeners[0](msg, { tab: { id: tabId } }, resolve);
     });
+
+  const startCapture = (timeoutMs = 2500, tabId = 1) =>
+    sendMsg({ action: "CAPTURE_DOWNLOAD", timeoutMs, referrer: "https://gemini.google.com/" }, tabId);
 
   return {
     sandbox,
     downloads,
     erased,
+    sendMsg,
     startCapture,
+    closeTab(tabId) {
+      onTabRemovedListeners.forEach((fn) => fn(tabId));
+    },
     emitCreated(item) {
       downloads.set(item.id, item);
       onCreatedListeners.forEach((fn) => fn(item));
@@ -142,7 +155,58 @@ async function run() {
   assert.equal(res3.success, false);
   assert.match(res3.error, /期间忽略：.*example\.com/);
 
-  console.log("ok 4 download capture scenarios");
+  // 5. 多标签页并发申请下载捕获槽：按 FIFO 串行放行，不互相顶掉也不串图
+  const h4 = createHarness();
+  const s1 = await h4.sendMsg({ action: "ACQUIRE_DOWNLOAD_SLOT", referrer: "https://gemini.google.com/" }, 10);
+  assert.equal(s1.success, true);
+  let s2Resolved = false;
+  const s2Promise = h4.sendMsg({ action: "ACQUIRE_DOWNLOAD_SLOT", referrer: "https://gemini.google.com/" }, 20).then((v) => {
+    s2Resolved = true;
+    return v;
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(s2Resolved, false, "标签页 1 持有槽位期间，标签页 2 必须排队等待");
+
+  const wait1 = h4.sendMsg({ action: "WAIT_DOWNLOAD_RESULT", token: s1.token, timeoutMs: 3000 }, 10);
+  h4.emitCreated({
+    id: 401,
+    url: "blob:null/tab1-img",
+    filename: "D:\\Download\\Gemini_Generated_Image_tab1.jpg",
+    mime: "image/jpeg",
+    state: "complete",
+    startTime: new Date().toISOString(),
+  });
+  const dl1 = await wait1;
+  assert.equal(dl1.success, true);
+  assert.equal(dl1.local_path, "D:\\Download\\Gemini_Generated_Image_tab1.jpg");
+
+  // 标签页 1 释放后，标签页 2 自动获得槽位并捕获自己的文件
+  const s2 = await s2Promise;
+  assert.equal(s2.success, true);
+  const wait2 = h4.sendMsg({ action: "WAIT_DOWNLOAD_RESULT", token: s2.token, timeoutMs: 3000 }, 20);
+  h4.emitCreated({
+    id: 402,
+    url: "blob:null/tab2-img",
+    filename: "D:\\Download\\Gemini_Generated_Image_tab2.jpg",
+    mime: "image/jpeg",
+    state: "complete",
+    startTime: new Date().toISOString(),
+  });
+  const dl2 = await wait2;
+  assert.equal(dl2.success, true);
+  assert.equal(dl2.local_path, "D:\\Download\\Gemini_Generated_Image_tab2.jpg");
+
+  // 6. 持有槽位的标签页意外关闭时自动释放槽位，不阻塞后续标签页
+  const h5 = createHarness();
+  const s3 = await h5.sendMsg({ action: "ACQUIRE_DOWNLOAD_SLOT", referrer: "https://gemini.google.com/" }, 30);
+  assert.equal(s3.success, true);
+  const s4Promise = h5.sendMsg({ action: "ACQUIRE_DOWNLOAD_SLOT", referrer: "https://gemini.google.com/" }, 40);
+  h5.closeTab(30);
+  const s4 = await s4Promise;
+  assert.equal(s4.success, true);
+  await h5.sendMsg({ action: "RELEASE_DOWNLOAD_SLOT", token: s4.token }, 40);
+
+  console.log("ok 6 download capture scenarios");
 }
 
 run().catch((err) => {
