@@ -90,18 +90,24 @@ window.GWB_SELECTORS = {
     "[aria-label*='正在上传']"
   ],
   response: [
+    "[data-testid='generated-image-gallery']",
     "[data-message-author-role='assistant']",
     "article[data-turn='assistant']"
   ],
   generatedImage: [
+    "[data-testid='generated-image-preview'] img",
+    "[data-testid='generated-image-gallery'] img",
     "img[src*='estuary/content']",
     "img[src*='oaiusercontent.com']",
+    "img[alt*='已生成图像']",
     "img[alt*='Generated image']",
     "img[alt*='生成的图片']",
     "img[alt*='图片']",
     "img"
   ],
   imageContainer: [
+    "[data-testid='generated-image-gallery']",
+    "[data-testid='generated-image-preview']",
     "[data-testid*='image']",
     "figure",
     ".group\\/imagegen-image",
