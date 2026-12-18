@@ -619,3 +619,14 @@ def test_image_size_reports_alpha_for_transparent_png():
         return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr))
     assert server.image_size(png(6)) == "1024×1024，含透明通道"
     assert server.image_size(png(2)) == "1024×1024"
+
+
+def test_temporary_chat_default_per_provider(client):
+    """Gemini 默认临时对话，ChatGPT 默认普通对话；任务里显式指定时以任务为准。"""
+    c, _ = client
+    g = c.post("/api/jobs", json={"prompt": "a"}).json()
+    o = c.post("/api/jobs", json={"prompt": "b", "provider": "chatgpt"}).json()
+    o2 = c.post("/api/jobs", json={"prompt": "c", "provider": "chatgpt", "temporary_chat": True}).json()
+    g2 = c.post("/api/jobs", json={"prompt": "d", "temporary_chat": False}).json()
+    got = {j["id"]: c.get(f"/api/jobs/{j['id']}").json()["temporary_chat"] for j in (g, o, o2, g2)}
+    assert [got[g["id"]], got[o["id"]], got[o2["id"]], got[g2["id"]]] == [True, False, True, False]

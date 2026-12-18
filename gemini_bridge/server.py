@@ -208,6 +208,10 @@ def _defaults_selectors_file_for(provider: str) -> Path:
     return WORKSPACE / ("selectors.default.json" if provider == DEFAULT_PROVIDER else f"selectors.{provider}.default.json")
 
 
+# 各站点默认是否开临时对话（任务里显式传 temporary_chat 时以任务为准）
+TEMP_CHAT_DEFAULTS = {"gemini": True, "chatgpt": False}
+
+
 # ---------------------------------------------------------------- 模型
 class JobIn(BaseModel):
     prompt: str = Field(..., min_length=1)
@@ -215,7 +219,8 @@ class JobIn(BaseModel):
     reference_images: List[str] = Field(default_factory=list)
     output_dir: str = ""
     output_name: str = ""
-    temporary_chat: bool = True
+    # 不填则按站点默认：Gemini 用临时对话，ChatGPT 用普通对话（见 TEMP_CHAT_DEFAULTS）
+    temporary_chat: Optional[bool] = None
     max_attempts: int = Field(2, ge=1, le=10)
     timeout_sec: int = Field(240, ge=30, le=1800)
     priority: int = 0
@@ -400,6 +405,8 @@ def _validate_job(payload: JobIn) -> Job:
             raise HTTPException(400, f"参考图超过 {MAX_REF_MB} MB: {raw}")
         refs.append(str(path))
     data = payload.model_dump()
+    if data.get("temporary_chat") is None:
+        data["temporary_chat"] = TEMP_CHAT_DEFAULTS.get(data.get("provider") or DEFAULT_PROVIDER, True)
     data["reference_images"] = refs
     data["output_name"] = _safe_name(payload.output_name) if payload.output_name else ""
     return Job(**data)

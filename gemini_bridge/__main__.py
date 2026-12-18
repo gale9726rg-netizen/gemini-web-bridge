@@ -36,6 +36,8 @@ def _post(args) -> dict:
         opts["provider"] = args.provider
     if args.no_temp:
         opts["temporary_chat"] = False
+    elif getattr(args, "temp", False):
+        opts["temporary_chat"] = True
     opts["max_attempts"] = args.attempts
     opts["timeout_sec"] = args.timeout
     return opts
@@ -99,7 +101,8 @@ def main(argv=None) -> int:
         sp.add_argument("--tag")
         sp.add_argument("--attempts", type=int, default=2)
         sp.add_argument("--timeout", type=int, default=240, help="单次生图等待秒数")
-        sp.add_argument("--no-temp", action="store_true", help="不使用临时对话")
+        sp.add_argument("--no-temp", action="store_true", help="强制普通对话（Gemini 默认临时对话）")
+        sp.add_argument("--temp", action="store_true", help="强制临时对话（ChatGPT 默认普通对话）")
 
     add_job_args(sub.add_parser("gen", help="提交并等待结果"))
     add_job_args(sub.add_parser("submit", help="只入队"))
@@ -145,7 +148,7 @@ def main(argv=None) -> int:
             if args.provider in ("gemini", "both"):
                 webbrowser.open("https://gemini.google.com/app?bridge=1")
             if args.provider in ("chatgpt", "both"):
-                webbrowser.open("https://chatgpt.com/?temporary-chat=true&bridge=1")
+                webbrowser.open("https://chatgpt.com/?bridge=1")
         print(f"[*] Web Bridge (默认 Gemini，兼容 ChatGPT): http://{args.host}:{args.port}  工作区: {os.environ['GEMINI_BRIDGE_WORKSPACE']}")
         uvicorn.run("gemini_bridge.server:app", host=args.host, port=args.port, log_level="warning")
         return 0

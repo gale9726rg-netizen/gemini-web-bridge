@@ -9,7 +9,7 @@ window.GWB_PROVIDER = {
   requireIdleBeforeImage: true,   // ChatGPT 生图从模糊渐进变清晰，必须等停止生成且不再模糊后再取图
   imageStableMs: 3000,
 
-  homeUrl(temporary = true) {
+  homeUrl(temporary = false) {
     return temporary ? "https://chatgpt.com/?temporary-chat=true" : "https://chatgpt.com/";
   },
 
@@ -64,7 +64,14 @@ window.GWB_PROVIDER = {
     const challenge = this.checkChallenge(ctx);
     if (challenge) throw Object.assign(new Error(challenge), { code: "challenge", retryable: true });
 
-    if (this.isBlankChat(ctx) && (!job.temporary_chat || this.tempActive(ctx))) {
+    // 页面还停在临时聊天地址（旧版默认或手动打开），而本任务要普通对话：先跳回普通首页
+    const inTempUrl = new URLSearchParams(location.search).get("temporary-chat") === "true";
+    if (!job.temporary_chat && inTempUrl) {
+      if (tries < 3) return this.navigateFresh(job, tries + 1, "opening", false, "当前是临时聊天页，本任务用普通对话", signal, ctx);
+      ctx.log("⚠ 退不出临时聊天页，继续当前页面执行");
+    }
+
+    if (this.isBlankChat(ctx) && (job.temporary_chat ? this.tempActive(ctx) : !inTempUrl)) {
       ctx.log(job.temporary_chat ? "已在空白临时对话中" : "已在空白新对话中");
       return;
     }
@@ -193,8 +200,8 @@ window.GWB_PROVIDER = {
   diagnoseExtras(r, add, ctx) {
     const nc = ctx.probe(ctx.S.newChat, document, ctx.outsideChat);
     const ncText = !nc.ok && ctx.byText(ctx.S.newChatText, document, ctx.outsideChat);
-    add("newChat", "新对话按钮", nc.ok ? nc : ncText ? { ok: true, element: ctx.describe(ncText), note: "文字匹配" } : { ok: false, note: "未找到（将通过跳转 /?temporary-chat=true 新开对话）" }, false);
-    add("tempActive", "当前是否临时对话", { ok: this.tempActive(ctx), note: this.tempActive(ctx) ? "是" : "否（执行任务时会自动跳转 ?temporary-chat=true）" }, false);
+    add("newChat", "新对话按钮", nc.ok ? nc : ncText ? { ok: true, element: ctx.describe(ncText), note: "文字匹配" } : { ok: false, note: "未找到（将通过跳转首页新开对话）" }, false);
+    add("tempActive", "当前是否临时对话", { ok: this.tempActive(ctx), note: this.tempActive(ctx) ? "是（ChatGPT 默认用普通对话，任务指定 temporary_chat=true 时才开临时）" : "否（ChatGPT 默认普通对话，属正常）" }, false);
     const tools = ctx.S.toolsButton ? ctx.probe(ctx.S.toolsButton, ctx.inputArea()) : { ok: false };
     add("toolsButton", "工具/加号按钮", tools.ok ? tools : { ok: false, note: "未找到（可选）" }, false);
     const ch = this.checkChallenge(ctx);
