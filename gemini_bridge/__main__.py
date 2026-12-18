@@ -139,11 +139,16 @@ def main(argv=None) -> int:
     p.add_argument("--update", action="store_true", help="立即从 GitHub 拉取远程选择器")
     p.add_argument("-p", "--provider", choices=("gemini", "chatgpt"), default="gemini")
     p.add_argument("--workspace", default="bridge_workspace")
+    sub.add_parser("guide", help="打印给 AI 调用方的使用说明（多轮修图、错误码、自动诊断等）")
     sub.add_parser("mcp", help="以 MCP（stdio）方式提供生图工具，给 Antigravity / Claude Desktop / Cursor 等客户端调用")
     p = sub.add_parser("prune", help="清理旧的历史任务 JSON、日志与失败现场（不删输出图）")
     p.add_argument("--days", type=float, default=30.0, help="清理早于指定天数的记录（默认 30 天）")
 
     args = parser.parse_args(argv)
+
+    if args.cmd == "guide":
+        print((Path(__file__).with_name("ai_guide.md")).read_text(encoding="utf-8"))
+        return 0
 
     if args.cmd == "mcp":
         try:

@@ -148,7 +148,9 @@ python -m gemini_bridge prune [--days 30]                 # 清理旧历史任�
 }
 ```
 
-提供的工具：`generate_image`（提交并等结果，支持参考图、`edits` 多轮修图、`provider`）、`submit_image_job`、`wait_job`、`get_job`、`list_jobs`、`bridge_status`、`retry_job`、`cancel_job`。
+AI 客户端连上时会自动收到一段简短说明（MCP `instructions`），并被引导先调 `get_usage_guide`：返回完整用法（多轮修图、多张图与透明 PNG 的保存规则、错误码怎么处理、自动诊断与改版预警）和当前队列/插件状态。同一份说明也是 MCP 资源 `bridge://guide`、HTTP `GET /api/guide`、命令 `python -m gemini_bridge guide`，源文件 `gemini_bridge/ai_guide.md`，以后加功能只改这一个文件。
+
+提供的工具：`get_usage_guide`、`generate_image`（提交并等结果，支持参考图、`edits` 多轮修图、`provider`）、`submit_image_job`、`wait_job`、`get_job`、`list_jobs`、`bridge_status`、`retry_job`、`cancel_job`。
 
 ## 6. 测试
 
@@ -166,6 +168,7 @@ node tests/download_capture.test.js     # 也可单独校验官方下载按钮�
 
 ## 更新记录
 
+- **1.3.1**：给 AI 调用方的使用说明 `gemini_bridge/ai_guide.md`，通过 MCP `instructions` + `get_usage_guide` 工具 + `bridge://guide` 资源、HTTP `GET /api/guide`、CLI `guide` 提供，附当前状态。
 - **1.3.0**：多轮修图（任务字段 `edits` / CLI `-e`，每轮结果 `名字_e1…`，`result_steps`）；远程选择器自动更新（GitHub `selectors/<站点>.json`，启动时及每 6 小时拉取，`selectors --update`，支持只读 token，本机覆盖优先）；连续 2 次页面元素类失败自动诊断并给出改版预警；MCP 接口 `python -m gemini_bridge mcp`（8 个工具，兼容 mcp 1.x / 2.x）。多轮任务的掉线回收时间按轮数放宽。
 - **1.2.1**：ChatGPT 默认改用普通对话（Gemini 仍默认临时对话），任务可用 `temporary_chat` 或 CLI `--temp/--no-temp` 覆盖；页面停在 ChatGPT 临时聊天地址时，普通任务会先跳回普通首页。
 - **1.2.0**：适配 2026-12-08 上线的 Nano Banana 3 新版 Gemini 生图界面（仅 Gemini，ChatGPT 不受影响）。一次多张图（免费最多 4 张、Pro/Ultra 10 张）逐张取回，按 `名字.png / 名字_2.png …` 保存；等图改为「生成结束 + 图片占位消失 + 图片集合 3 秒不变」（占位残留超 25 秒按完成处理）。Gemini 取图一律先点这张图自己的「下载完整尺寸」（多图并排时只在该图容器内找，找不到再试图片「更多」菜单里的下载），保证透明背景拿到带透明通道的 PNG，之后才退回 `=s0` / 页面图。开任务和取图前自动关闭误开的全屏编辑器/灯箱。保存日志标注「含透明通道」。诊断新增逐图下载按钮检测（`hints.response_images`、`perImageDownload`）和遮挡检测（`overlay`）。新增可热覆盖的选择器键：`imageLoading`、`imageMoreButton`、`overlay`、`overlayCloseButton`、`downloadMenuText`。

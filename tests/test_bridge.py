@@ -699,3 +699,9 @@ def test_mcp_server_registers_tools():
     pytest.importorskip("mcp")
     from gemini_bridge import mcp_server
     assert mcp_server.server is not None and callable(mcp_server.generate_image)
+
+
+def test_ai_guide_served(client):
+    c, _ = client
+    res = c.get("/api/guide").json()
+    assert "多轮修图" in res["guide"] and "drift_alert" in res["guide"] and "runner_online" in res["status"]

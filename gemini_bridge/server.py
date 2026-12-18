@@ -690,6 +690,19 @@ def health() -> dict:
     }
 
 
+@app.get("/api/guide")
+def guide() -> dict:
+    """给 AI 调用方的使用说明（与 MCP 的 get_usage_guide 同源），附当前状态。"""
+    path = Path(__file__).with_name("ai_guide.md")
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    st = _status()
+    return {
+        "version": __version__,
+        "guide": text,
+        "status": {k: st.get(k) for k in ("counts", "paused", "pause_reason", "runner_online", "active_workers", "drift_alert")},
+    }
+
+
 @app.get("/api/status")
 def status(provider: Optional[str] = None) -> dict:
     return _status(provider)

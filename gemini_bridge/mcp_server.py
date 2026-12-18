@@ -12,7 +12,18 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Dict, List, Optional
 
+from pathlib import Path
+
 from .client import DEFAULT_URL, BridgeError, GeminiBridgeClient
+
+GUIDE_PATH = Path(__file__).with_name("ai_guide.md")
+
+
+def load_guide() -> str:
+    try:
+        return GUIDE_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return "（ai_guide.md 缺失）"
 
 try:  # mcp 2.x
     from mcp.server.mcpserver import MCPServer as _Server
@@ -20,10 +31,13 @@ except ImportError:  # mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server  # type: ignore[no-redef]
 
 INSTRUCTIONS = (
-    "本地网页生图桥：把提示词（可带本地参考图路径）交给浏览器里已登录的 Gemini（默认，Nano Banana）或 ChatGPT 网页端生图，"
-    "原图保存到本地并返回文件路径。生图一张通常 30 秒到 3 分钟。"
-    "简单场景用 generate_image（会等结果）；批量或很慢时用 submit_image_job + wait_job / get_job。"
-    "edits 可做多轮修图：首图出来后在同一对话里依次发送修改指令，每轮的图都保存（名字_e1、名字_e2…）。"
+    "本地网页生图桥：把提示词（可带本地参考图绝对路径）交给浏览器里已登录的 Gemini（默认，Nano Banana）或 ChatGPT 网页端生图，"
+    "原图保存到本机并返回文件路径，一张通常 30 秒到 3 分钟。\n"
+    "首次使用请先调用 get_usage_guide：它返回完整用法（多轮修图 edits、多张图与透明 PNG 的保存规则、错误码怎么处理、"
+    "自动诊断与页面改版预警 drift_alert）以及当前队列/插件在线状态。\n"
+    "要点：提交前看 bridge_status 的 runner_online / paused / drift_alert；一张图用 generate_image，批量用 submit_image_job + wait_job；"
+    "edits=[...] 在同一对话里依次修改，每轮结果为 名字_e1、名字_e2…，result_steps 标明轮次；"
+    "quota 会自动暂停并恢复，无需重提；refused 要改写提示词；连续 editor/send/upload/no_image/timeout 多半是页面改版，告知用户发诊断报告。"
 )
 
 server = _Server("gemini-web-bridge", instructions=INSTRUCTIONS)
@@ -55,6 +69,29 @@ def _options(provider: str, edits: Optional[List[str]], output_dir: str, output_
 
 
 @server.tool()
+async def get_usage_guide() -> Dict[str, Any]:
+    """返回给 AI 的完整使用说明（多轮修图、多图/透明 PNG、错误码处理、自动诊断与改版预警），并附当前状态。首次使用先调这个。"""
+    def run() -> Dict[str, Any]:
+        info: Dict[str, Any] = {"guide": load_guide()}
+        try:
+            with _client() as bridge:
+                health = bridge.health()
+                st = bridge.status()
+            info["bridge"] = {"version": health.get("version"), "url": DEFAULT_URL}
+            info["status"] = {k: st.get(k) for k in ("counts", "paused", "pause_reason", "runner_online", "active_workers", "drift_alert")}
+            info["providers"] = {p: {k: v.get(k) for k in ("runner_online", "paused", "pause_reason", "drift_alert")} for p, v in (st.get("providers") or {}).items()}
+        except BridgeError as exc:
+            info["status_error"] = f"{exc}（本地服务未启动时，请让用户运行 python -m gemini_bridge serve）"
+        return info
+    return await asyncio.to_thread(run)
+
+
+@server.resource("bridge://guide", name="usage-guide", description="Gemini Web Bridge 给 AI 的使用说明", mime_type="text/markdown")
+def usage_guide_resource() -> str:
+    return load_guide()
+
+
+@server.tool()
 async def generate_image(
     prompt: str,
     reference_images: Optional[List[str]] = None,
@@ -71,7 +108,8 @@ async def generate_image(
     prompt: 提示词。reference_images: 本机参考图绝对路径（可选，多张）。
     provider: "gemini"（默认）或 "chatgpt"。edits: 多轮修图指令（可选，按顺序执行）。
     output_dir / output_name: 保存目录与文件名（不含扩展名）。temporary_chat: 不填按站点默认（Gemini 临时、ChatGPT 普通）。
-    wait_minutes: 最长等待分钟数；超时时任务仍在队列里继续，可用 get_job 查询。
+    wait_minutes: 最长等待分钟数（多轮修图每轮约 1–3 分钟，请相应调大）；超时时任务仍在队列里继续，可用 get_job 查询。
+    返回 result_paths 与 result_steps（0=首轮，k=第 k 条修改）。完整规则见 get_usage_guide。
     """
     def run() -> Dict[str, Any]:
         with _client() as bridge:
