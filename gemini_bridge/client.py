@@ -108,6 +108,10 @@ class GeminiBridgeClient:
     def selectors(self, provider: str = "gemini") -> Dict[str, Any]:
         return self._req("GET", "/api/selectors", params={"provider": provider})
 
+    def update_selectors(self, provider: Optional[str] = None) -> Dict[str, Any]:
+        """立即从 GitHub 拉取远程选择器（服务默认每 6 小时自动拉一次）。"""
+        return self._req("POST", "/api/selectors/update", params={"provider": provider} if provider else None)
+
     def latest_diagnostics(self, provider: Optional[str] = None) -> Dict[str, Any]:
         params = {"provider": provider} if provider else None
         return self._req("GET", "/api/diagnostics/latest", params=params)

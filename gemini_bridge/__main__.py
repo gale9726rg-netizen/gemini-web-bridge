@@ -38,6 +38,8 @@ def _post(args) -> dict:
         opts["temporary_chat"] = False
     elif getattr(args, "temp", False):
         opts["temporary_chat"] = True
+    if getattr(args, "edit", None):
+        opts["edits"] = args.edit
     opts["max_attempts"] = args.attempts
     opts["timeout_sec"] = args.timeout
     return opts
@@ -103,6 +105,7 @@ def main(argv=None) -> int:
         sp.add_argument("--timeout", type=int, default=240, help="单次生图等待秒数")
         sp.add_argument("--no-temp", action="store_true", help="强制普通对话（Gemini 默认临时对话）")
         sp.add_argument("--temp", action="store_true", help="强制临时对话（ChatGPT 默认普通对话）")
+        sp.add_argument("-e", "--edit", action="append", default=[], help="多轮修图：首图出来后在同一对话里发送的修改指令（可多次，按顺序执行）")
 
     add_job_args(sub.add_parser("gen", help="提交并等待结果"))
     add_job_args(sub.add_parser("submit", help="只入队"))
@@ -133,12 +136,23 @@ def main(argv=None) -> int:
     p.add_argument("-p", "--provider", choices=("gemini", "chatgpt"))
     p = sub.add_parser("selectors", help="查看选择器覆盖")
     p.add_argument("--init", action="store_true", help="在工作区生成 selectors[.provider].json 模板")
+    p.add_argument("--update", action="store_true", help="立即从 GitHub 拉取远程选择器")
     p.add_argument("-p", "--provider", choices=("gemini", "chatgpt"), default="gemini")
     p.add_argument("--workspace", default="bridge_workspace")
+    sub.add_parser("mcp", help="以 MCP（stdio）方式提供生图工具，给 Antigravity / Claude Desktop / Cursor 等客户端调用")
     p = sub.add_parser("prune", help="清理旧的历史任务 JSON、日志与失败现场（不删输出图）")
     p.add_argument("--days", type=float, default=30.0, help="清理早于指定天数的记录（默认 30 天）")
 
     args = parser.parse_args(argv)
+
+    if args.cmd == "mcp":
+        try:
+            from .mcp_server import main as mcp_main
+        except ImportError as exc:
+            print(f"[x] 缺少 MCP 依赖：{exc}\n    先运行：pip install -r requirements-mcp.txt", file=sys.stderr)
+            return 2
+        mcp_main()
+        return 0
 
     if args.cmd == "serve":
         os.environ["GEMINI_BRIDGE_WORKSPACE"] = str(Path(args.workspace).resolve())
@@ -150,6 +164,9 @@ def main(argv=None) -> int:
             if args.provider in ("chatgpt", "both"):
                 webbrowser.open("https://chatgpt.com/?bridge=1")
         print(f"[*] Web Bridge (默认 Gemini，兼容 ChatGPT): http://{args.host}:{args.port}  工作区: {os.environ['GEMINI_BRIDGE_WORKSPACE']}")
+        from .server import start_remote_selectors_updater
+        if start_remote_selectors_updater():
+            print("[*] 远程选择器自动更新已开启（GitHub selectors/，每 6 小时；GEMINI_BRIDGE_SELECTORS_URL=off 可关闭）")
         uvicorn.run("gemini_bridge.server:app", host=args.host, port=args.port, log_level="warning")
         return 0
 
@@ -219,6 +236,8 @@ def main(argv=None) -> int:
                 mark = "OK " if check.get("ok") else ("XX " if check.get("required") else "-- ")
                 detail = check.get("element") or check.get("note") or ""
                 print(f"  {mark}{check.get('label')}: {detail}")
+        elif args.cmd == "selectors" and args.update:
+            _print(client.update_selectors(args.provider))
         elif args.cmd == "selectors":
             _print(client.selectors(args.provider))
         elif args.cmd == "prune":

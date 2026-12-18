@@ -93,6 +93,7 @@ python -m gemini_bridge prune [--days 30]                 # 清理旧历史任�
 | reference_images | [] | 可选。本地图片路径，可多张，单张 ≤15MB；为空就是纯提示词生图 |
 | output_dir / output_name | 工作区 outputs / 任务 id | 结果位置；扩展名按图片实际格式；多图时追加 `_2`、`_3` |
 | temporary_chat | 按站点 | 不填时 Gemini 每个任务开新的临时对话，ChatGPT 每个任务开新的普通对话；填 true/false 强制（CLI `--temp` / `--no-temp`） |
+| edits | [] | 多轮修图：首轮出图后，在同一对话里按顺序发送这些修改指令，每轮的图都保存为 `名字_e1`、`名字_e2`…（一轮多张时再加 `_2`）；任务结果里 `result_steps` 标明每张图属于第几轮。CLI：`gen "提示词" -e "改成蓝色" -e "加一盏台灯"` |
 | max_attempts | 2 | 失败自动重试次数 |
 | timeout_sec | 240 | 单次等待生图上限 |
 | priority | 0 | 越大越先做 |
@@ -121,6 +122,34 @@ python -m gemini_bridge prune [--days 30]                 # 清理旧历史任�
    - 所有可用键和默认值见插件自动生成的 `bridge_workspace/selectors.default.json`。
 3. 确认稳定后，再把选择器合进 `extension/selectors.js` 的默认值。
 
+### 远程选择器自动更新
+- 仓库里的 `selectors/gemini.json`、`selectors/chatgpt.json` 是「远程层」：网页改版时只要在 GitHub 上改这两个文件，各台电脑的本地服务在启动时和每 6 小时自动拉取（缓存到 `bridge_workspace/selectors.remote.<站点>.json`），插件约 10 秒内热更新，**不用重装插件**。立即拉取：`python -m gemini_bridge selectors --update`。
+- 仓库是私有的：给每台电脑设一个只读 token（GitHub → Settings → Developer settings → Fine-grained tokens，只勾这个仓库的 Contents: Read），然后 `setx GEMINI_BRIDGE_GITHUB_TOKEN "你的token"` 后重开终端。不设 token 时，拉不到就退回本地仓库里的 `selectors/` 文件（`git pull` 后生效）。
+- 合并顺序：本机 `bridge_workspace/selectors.json`（手改，最优先）> 远程层 > 插件内置默认。关闭自动拉取：`setx GEMINI_BRIDGE_SELECTORS_URL off`。
+
+### 连续失败自动诊断
+同一站点连续 2 次因页面元素问题失败（`editor / send / upload / no_image / timeout / temporary_chat / error`），插件会就地自动跑一次诊断（10 分钟内最多一次），报告存到 `bridge_workspace/diagnostics/`（`trigger: "auto"`，附带失败的任务和步骤），面板和 `status` 里出现「可能页面改版」预警；之后任一任务成功即清除。阈值和冷却可用 `GEMINI_BRIDGE_AUTODIAG_AFTER`、`GEMINI_BRIDGE_AUTODIAG_COOLDOWN`（秒）调整。
+
+## 5.5 MCP 接口（给 Antigravity / Claude Desktop / Cursor 等用）
+1. 安装：`pip install -r requirements-mcp.txt`（需 Python 3.10+）。
+2. 保持 `python -m gemini_bridge serve` 和浏览器插件在线。
+3. 在客户端的 MCP 配置里加：
+
+```json
+{
+  "mcpServers": {
+    "gemini-web-bridge": {
+      "command": "python",
+      "args": ["-m", "gemini_bridge", "mcp"],
+      "cwd": "D:\\AIWorkSpace\\通用工具\\gemini-web-bridge",
+      "env": { "GEMINI_BRIDGE_URL": "http://127.0.0.1:8765", "PYTHONPATH": "D:\\AIWorkSpace\\通用工具\\gemini-web-bridge" }
+    }
+  }
+}
+```
+
+提供的工具：`generate_image`（提交并等结果，支持参考图、`edits` 多轮修图、`provider`）、`submit_image_job`、`wait_job`、`get_job`、`list_jobs`、`bridge_status`、`retry_job`、`cancel_job`。
+
 ## 6. 测试
 
 ```powershell
@@ -137,6 +166,7 @@ node tests/download_capture.test.js     # 也可单独校验官方下载按钮�
 
 ## 更新记录
 
+- **1.3.0**：多轮修图（任务字段 `edits` / CLI `-e`，每轮结果 `名字_e1…`，`result_steps`）；远程选择器自动更新（GitHub `selectors/<站点>.json`，启动时及每 6 小时拉取，`selectors --update`，支持只读 token，本机覆盖优先）；连续 2 次页面元素类失败自动诊断并给出改版预警；MCP 接口 `python -m gemini_bridge mcp`（8 个工具，兼容 mcp 1.x / 2.x）。多轮任务的掉线回收时间按轮数放宽。
 - **1.2.1**：ChatGPT 默认改用普通对话（Gemini 仍默认临时对话），任务可用 `temporary_chat` 或 CLI `--temp/--no-temp` 覆盖；页面停在 ChatGPT 临时聊天地址时，普通任务会先跳回普通首页。
 - **1.2.0**：适配 2026-12-08 上线的 Nano Banana 3 新版 Gemini 生图界面（仅 Gemini，ChatGPT 不受影响）。一次多张图（免费最多 4 张、Pro/Ultra 10 张）逐张取回，按 `名字.png / 名字_2.png …` 保存；等图改为「生成结束 + 图片占位消失 + 图片集合 3 秒不变」（占位残留超 25 秒按完成处理）。Gemini 取图一律先点这张图自己的「下载完整尺寸」（多图并排时只在该图容器内找，找不到再试图片「更多」菜单里的下载），保证透明背景拿到带透明通道的 PNG，之后才退回 `=s0` / 页面图。开任务和取图前自动关闭误开的全屏编辑器/灯箱。保存日志标注「含透明通道」。诊断新增逐图下载按钮检测（`hints.response_images`、`perImageDownload`）和遮挡检测（`overlay`）。新增可热覆盖的选择器键：`imageLoading`、`imageMoreButton`、`overlay`、`overlayCloseButton`、`downloadMenuText`。
 - **1.1.0**：支持多账号多窗口并发执行不重复派发：服务端与扩展引入标签页级 `worker_id`，按窗口隔离 `quota` 限额暂停与 `challenge` 验证暂停（单账号触限不影响其他账号继续消化队列），`status` 新增在线并发窗口统计、HUD 标题栏新增 `N并发` 徽章、`pause/resume` 支持 `-w <worker_id>`；`background.js` 升级为 FIFO 下载捕获槽队列并监听标签页关闭自动释放，同浏览器 Profile 下多窗口并发出图也不会互相顶掉或串图。

@@ -37,6 +37,7 @@ class Job:
     priority: int = 0                                           # 越大越先执行
     tag: str = ""                                               # 业务分组，例如 "banner/tableware"
     metadata: Dict[str, Any] = field(default_factory=dict)      # 调用方自定义，原样返回
+    edits: List[str] = field(default_factory=list)              # 多轮修图：首图出来后在同一对话里依次发送的修改指令
     id: str = field(default_factory=lambda: time.strftime("%Y%m%d%H%M%S") + "_" + uuid.uuid4().hex[:6])
     status: str = QUEUED
     attempts: int = 0
@@ -44,6 +45,7 @@ class Job:
     error: str = ""
     error_code: str = ""
     result_paths: List[str] = field(default_factory=list)
+    result_steps: List[int] = field(default_factory=list)       # 与 result_paths 一一对应：0=首轮，k=第 k 条修改指令
     created_at: float = field(default_factory=time.time)
     started_at: float = 0.0
     finished_at: float = 0.0
@@ -125,7 +127,7 @@ class JobStore:
             for job in self._jobs.values():
                 if provider and job.provider != provider:
                     continue
-                if job.status == RUNNING and now - job.started_at > max(lock_timeout, job.timeout_sec + 60):
+                if job.status == RUNNING and now - job.started_at > max(lock_timeout, job.timeout_sec * (1 + len(job.edits)) + 60):   # 多轮修图按轮数放宽
                     job.worker_id = ""
                     if job.attempts >= job.max_attempts:
                         job.status = FAILED

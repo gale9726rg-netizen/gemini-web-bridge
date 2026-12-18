@@ -132,7 +132,8 @@ def _queue_one(c, tmp):
 
 def test_selector_overrides_hot_reload(client):
     c, tmp = client
-    assert c.get("/api/selectors").json() == {"rev": "0", "overrides": {}, "path": str(tmp / "ws" / "selectors.json")}
+    first = c.get("/api/selectors").json()
+    assert first["overrides"] == {} and first["path"] == str(tmp / "ws" / "selectors.json")
     rev0 = c.get("/api/status").json()["selectors_rev"]
     (tmp / "ws" / "selectors.json").write_text(json.dumps({
         "_说明": "注释", "editor": ["div.new-editor"], "sendButton": [], "quotaText": "/foo/i", "bad": 3,
@@ -630,3 +631,71 @@ def test_temporary_chat_default_per_provider(client):
     g2 = c.post("/api/jobs", json={"prompt": "d", "temporary_chat": False}).json()
     got = {j["id"]: c.get(f"/api/jobs/{j['id']}").json()["temporary_chat"] for j in (g, o, o2, g2)}
     assert [got[g["id"]], got[o["id"]], got[o2["id"]], got[g2["id"]]] == [True, False, True, False]
+
+
+def test_remote_selector_layer_merges_under_user_overrides(client, monkeypatch, tmp_path):
+    """远程/仓库层 selectors/{provider}.json 与本机覆盖合并：列表本机在前，字符串本机优先；远程缓存优先于仓库文件。"""
+    c, tmp = client
+    from gemini_bridge import server
+    repo = tmp_path / "repo_selectors"
+    repo.mkdir()
+    (repo / "gemini.json").write_text(json.dumps({"_说明": "x", "editor": ["div.repo"], "downloadText": "/repo/i"}), encoding="utf-8")
+    monkeypatch.setattr(server, "REPO_SELECTORS_DIR", repo)
+    res = c.get("/api/selectors").json()
+    assert res["overrides"] == {"editor": ["div.repo"], "downloadText": "/repo/i"}
+    rev_repo = c.get("/api/status").json()["selectors_rev"]
+    (tmp / "ws" / "selectors.json").write_text(json.dumps({"editor": ["div.mine"], "downloadText": "/mine/i"}), encoding="utf-8")
+    res = c.get("/api/selectors").json()
+    assert res["overrides"] == {"editor": ["div.mine", "div.repo"], "downloadText": "/mine/i"}
+    (tmp / "ws" / "selectors.remote.gemini.json").write_text(json.dumps({"editor": ["div.remote"]}), encoding="utf-8")
+    res = c.get("/api/selectors").json()
+    assert res["overrides"]["editor"] == ["div.mine", "div.remote"] and res["remote_path"].endswith("selectors.remote.gemini.json")
+    assert c.get("/api/status").json()["selectors_rev"] != rev_repo
+
+
+def test_remote_selector_update_off_and_fetch(client, monkeypatch):
+    c, tmp = client
+    from gemini_bridge import server
+    monkeypatch.setattr(server, "REMOTE_SELECTORS_URL", "off")
+    assert server.update_remote_selectors("gemini")["ok"] is False
+    src = tmp / "remote_src.json"
+    src.write_text(json.dumps({"editor": ["div.from-github"]}), encoding="utf-8")
+    monkeypatch.setattr(server, "REMOTE_SELECTORS_URL", src.as_uri().replace("remote_src", "remote_src").replace(".json", "") + ".json")
+    info = c.post("/api/selectors/update", params={"provider": "gemini"}).json()["results"][0]
+    assert info["ok"] and info["changed"] and info["keys"] == ["editor"]
+    assert c.get("/api/selectors").json()["overrides"]["editor"][0] == "div.from-github"
+    again = server.update_remote_selectors("gemini")
+    assert again["ok"] and again["changed"] is False
+
+
+def test_multi_turn_edits_saved_per_step(client):
+    c, tmp = client
+    job = c.post("/api/jobs", json={"prompt": "a chair", "edits": ["make it red", "  ", "add a lamp"], "output_dir": str(tmp / "out"), "output_name": "chair"}).json()
+    task = c.get("/api/runner/next").json()
+    assert task["edits"] == ["make it red", "add a lamp"]
+    imgs = [{"data_url": data_url(PNG), "step": 0}, {"data_url": data_url(PNG), "step": 0},
+            {"data_url": data_url(PNG), "step": 1}, {"data_url": data_url(JPG, "image/jpeg"), "step": 2}]
+    res = c.post("/api/runner/complete", json={"job_id": job["id"], "images": imgs}).json()
+    names = [Path(p).name for p in res["result_paths"]]
+    assert names == ["chair.png", "chair_2.png", "chair_e1.png", "chair_e2.jpg"]
+    assert c.get(f"/api/jobs/{job['id']}").json()["result_steps"] == [0, 0, 1, 2]
+
+
+def test_drift_streak_triggers_autodiag_once(client):
+    c, _ = client
+    ids = [c.post("/api/jobs", json={"prompt": f"p{i}", "max_attempts": 1}).json()["id"] for i in range(4)]
+    out = []
+    for jid in ids[:3]:
+        c.get("/api/runner/next")
+        out.append(c.post("/api/runner/fail", json={"job_id": jid, "error": "x", "code": "editor"}).json())
+    assert [o.get("run_diagnose", False) for o in out] == [False, True, False]   # 第 2 次触发，冷却期内不重复
+    assert out[-1]["fail_streak"] == 3 and "可能页面改版" in c.get("/api/status").json()["drift_alert"]
+    c.get("/api/runner/next")
+    c.post("/api/runner/complete", json={"job_id": ids[3], "images": [{"data_url": data_url(PNG)}]})
+    assert c.get("/api/status").json()["drift_alert"] == ""
+
+
+def test_mcp_server_registers_tools():
+    pytest.importorskip("mcp")
+    from gemini_bridge import mcp_server
+    assert mcp_server.server is not None and callable(mcp_server.generate_image)

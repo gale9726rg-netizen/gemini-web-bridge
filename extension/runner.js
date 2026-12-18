@@ -185,7 +185,12 @@
       ui.workersBadge.title = `当前站点在线 ${n} 个并发窗口（本窗口：${WORKER_ID}）`;
       ui.workersBadge.classList.toggle("gwb-show", n > 1);
     }
+    if (typeof res.drift_alert === "string" && res.drift_alert !== lastDriftAlert) {
+      lastDriftAlert = res.drift_alert;
+      if (res.drift_alert) log(`⚠ ${res.drift_alert}`);
+    }
   }
+  let lastDriftAlert = "";
   const persistLog = () => {
     try {
       sessionStorage.setItem(LOG_KEY, ui.log.textContent);
@@ -731,10 +736,10 @@
     blobToDataUrl, fetchViaBg, grabViaDownloadButton, ownBox, hover
   };
 
-  async function diagnose() {
-    log(`开始诊断（${P.id}）…`);
+  async function diagnose(trigger = "manual", context = null) {
+    log(trigger === "auto" ? `连续失败，自动诊断（${P.id}）…` : `开始诊断（${P.id}）…`);
     await loadSelectors();
-    const r = { provider: P.id, worker_id: WORKER_ID, version: VERSION, url: location.href, time: new Date().toISOString(), lang: document.documentElement.lang, ua: navigator.userAgent, checks: {}, hints: {} };
+    const r = { provider: P.id, trigger, context, worker_id: WORKER_ID, version: VERSION, url: location.href, time: new Date().toISOString(), lang: document.documentElement.lang, ua: navigator.userAgent, checks: {}, hints: {} };
     const add = (name, label, res, required) => {
       r.checks[name] = { label, required, ...res };
       log(`${res.ok ? "✔" : required ? "✘" : "·"} ${label}${res.ok ? `：${res.element || res.note || ""}${res.index ? `（第 ${res.index + 1} 候选）` : ""}` : res.note ? `：${res.note}` : "：未找到"}`);
@@ -783,7 +788,7 @@
     log(`诊断结果：${r.summary}`);
     const text = JSON.stringify(r, null, 2);
     try { const res = await api("/api/runner/diagnostics", r); log(`诊断报告已保存：${res.path}`); } catch (e) { log(`报告保存失败：${e.message}`); }
-    try { await navigator.clipboard.writeText(text); log("诊断报告已复制到剪贴板"); } catch (_) {}
+    if (trigger !== "auto") { try { await navigator.clipboard.writeText(text); log("诊断报告已复制到剪贴板"); } catch (_) {} }
     return r;
   }
 
@@ -821,11 +826,30 @@
       imgs.forEach((img) => seenImages.add(img.currentSrc || img.src));
       currentStep = "回传图片"; setStatus("回传图片");
       const images = [];
-      if (imgs.length > 1) log(`本次共 ${imgs.length} 张图，逐张取回`);
-      for (const img of imgs) {
+      const grabAll = async (list, step) => {
+        if (list.length > 1) log(`${step ? `第 ${step} 轮修改` : "首轮"}共 ${list.length} 张图，逐张取回`);
+        for (const img of list) {
+          checkAborted(signal);
+          if (P.closeOverlays) await P.closeOverlays(ctx, signal);
+          images.push({ ...(await grab(img, signal)), step });
+        }
+      };
+      await grabAll(imgs, 0);
+      // 多轮修图：在同一对话里依次发送修改指令，每轮的图都保存（名字_e1、名字_e2…）
+      const edits = Array.isArray(job.edits) ? job.edits : [];
+      for (const [i, editText] of edits.entries()) {
+        const step = i + 1;
         checkAborted(signal);
         if (P.closeOverlays) await P.closeOverlays(ctx, signal);
-        images.push(await grab(img, signal));
+        currentStep = `修改 ${step}/${edits.length}`; setStatus(`多轮修图 ${step}/${edits.length}`);
+        log(`多轮修图 ${step}/${edits.length}：${editText.slice(0, 60)}${editText.length > 60 ? "…" : ""}`);
+        const base = responses().length;
+        await sendPrompt({ ...job, prompt: editText, prompt_single_line: norm(editText) }, signal);
+        currentStep = `等待修改 ${step} 出图`;
+        const stepImgs = await waitForImages(base, job.timeout_sec || 240, signal);
+        stepImgs.forEach((img) => seenImages.add(img.currentSrc || img.src));
+        currentStep = `回传修改 ${step}`;
+        await grabAll(stepImgs, step);
       }
       checkAborted(signal);
       await flushLogs();
@@ -852,6 +876,11 @@
       syncStatusMeta(res);
       if (res.paused) log(`${res.worker_paused ? "本窗口已暂停（不影响其他账号）" : "执行器已暂停"}：${res.pause_reason}`);
       if (res.snapshot_path) log(`现场已保存：${res.snapshot_path}`);
+      if (res.run_diagnose) {
+        // 连续因页面元素失败：就地跑一次诊断，把当时页面结构存下来，方便对照改选择器
+        try { await diagnose("auto", { job_id: job.job_id, code, step: currentStep, fail_streak: res.fail_streak }); }
+        catch (e) { log(`自动诊断出错：${e.message}`); }
+      }
     } catch (e) { log(`回报失败也失败了：${e.message}`); }
     currentJob = null;
   }

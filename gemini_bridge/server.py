@@ -79,6 +79,9 @@ def _new_runner_state() -> Dict[str, Any]:
         "manual_pause": False,
         "last_seen": 0.0,
         "last_log": "",
+        "fail_streak": 0,          # 连续「疑似页面改版」类失败次数，成功一次清零
+        "drift_alert": "",
+        "last_autodiag": 0.0,
         "batch_ids": set(),
         "workers": {},
     }
@@ -208,6 +211,22 @@ def _defaults_selectors_file_for(provider: str) -> Path:
     return WORKSPACE / ("selectors.default.json" if provider == DEFAULT_PROVIDER else f"selectors.{provider}.default.json")
 
 
+# 这些失败码大多是页面元素找不到/没反应，连续出现通常意味着网页改版
+DRIFT_CODES = {"editor", "send", "upload", "no_image", "timeout", "temporary_chat", "error"}
+AUTODIAG_AFTER = int(os.environ.get("GEMINI_BRIDGE_AUTODIAG_AFTER", "2"))
+AUTODIAG_COOLDOWN = float(os.environ.get("GEMINI_BRIDGE_AUTODIAG_COOLDOWN", "600"))
+
+# 远程选择器：服务启动时及每隔几小时从 GitHub 拉 selectors/{provider}.json，网页改版时不用重装插件。
+# 私有仓库需设 GEMINI_BRIDGE_GITHUB_TOKEN（只读 token）；拉不到时退回本地仓库里的同名文件（git pull 后生效）。
+REMOTE_SELECTORS_URL = os.environ.get(
+    "GEMINI_BRIDGE_SELECTORS_URL",
+    "https://raw.githubusercontent.com/gale9726rg-netizen/gemini-web-bridge/main/selectors/{provider}.json",
+)
+REMOTE_SELECTORS_TOKEN = os.environ.get("GEMINI_BRIDGE_GITHUB_TOKEN", "")
+REMOTE_REFRESH_HOURS = float(os.environ.get("GEMINI_BRIDGE_SELECTORS_REFRESH_HOURS", "6"))
+REPO_SELECTORS_DIR = Path(__file__).resolve().parent.parent / "selectors"
+remote_selectors_state: Dict[str, Dict[str, Any]] = {}
+
 # 各站点默认是否开临时对话（任务里显式传 temporary_chat 时以任务为准）
 TEMP_CHAT_DEFAULTS = {"gemini": True, "chatgpt": False}
 
@@ -226,6 +245,8 @@ class JobIn(BaseModel):
     priority: int = 0
     tag: str = ""
     metadata: Dict[str, Any] = Field(default_factory=dict)
+    # 多轮修图：首轮出图后，在同一对话里依次发送这些修改指令，每一轮的图都保存（名字_e1、名字_e2…）
+    edits: List[str] = Field(default_factory=list, max_length=20)
 
 
 class ImageIn(BaseModel):
@@ -233,6 +254,7 @@ class ImageIn(BaseModel):
     url: Optional[str] = None
     # 插件让 Chrome 把官方下载落到本机后传来的绝对路径；服务读完即删
     local_path: Optional[str] = None
+    step: int = Field(0, ge=0, le=20)   # 0=首轮，k=第 k 条修改指令
 
 
 class CompleteIn(BaseModel):
@@ -404,7 +426,9 @@ def _validate_job(payload: JobIn) -> Job:
         if path.stat().st_size > MAX_REF_MB * 1024 * 1024:
             raise HTTPException(400, f"参考图超过 {MAX_REF_MB} MB: {raw}")
         refs.append(str(path))
+    edits = [e.strip() for e in payload.edits if e and e.strip()]
     data = payload.model_dump()
+    data["edits"] = edits
     if data.get("temporary_chat") is None:
         data["temporary_chat"] = TEMP_CHAT_DEFAULTS.get(data.get("provider") or DEFAULT_PROVIDER, True)
     data["reference_images"] = refs
@@ -491,27 +515,113 @@ if RETENTION_DAYS > 0:
     prune_workspace(RETENTION_DAYS)
 
 
-def _selectors_rev(provider: str = DEFAULT_PROVIDER) -> str:
+def _remote_cache_file(provider: str) -> Path:
+    return WORKSPACE / f"selectors.remote.{provider}.json"
+
+
+def _mtime(path: Path) -> str:
     try:
-        return str(_selectors_file_for(provider).stat().st_mtime_ns)
+        return str(path.stat().st_mtime_ns)
     except OSError:
         return "0"
 
 
+def _selectors_rev(provider: str = DEFAULT_PROVIDER) -> str:
+    user_rev = _mtime(_selectors_file_for(provider))
+    remote_rev = _mtime(_remote_cache_file(provider))
+    repo_rev = _mtime(REPO_SELECTORS_DIR / f"{provider}.json")
+    if remote_rev == "0" and repo_rev == "0":
+        return user_rev
+    return f"{user_rev}.{remote_rev}.{repo_rev}"
+
+
+def _clean_selector_dict(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("顶层必须是 JSON 对象")
+    return {k: v for k, v in raw.items() if not k.startswith("_") and isinstance(v, (list, str)) and v != []}
+
+
+def _remote_selector_layer(provider: str) -> Dict[str, Any]:
+    """远程层：优先 GitHub 拉下来的缓存，没有则用本地仓库 selectors/{provider}.json。"""
+    for path in (_remote_cache_file(provider), REPO_SELECTORS_DIR / f"{provider}.json"):
+        if path.is_file():
+            try:
+                return {"overrides": _clean_selector_dict(json.loads(path.read_text(encoding="utf-8-sig"))), "path": str(path)}
+            except Exception as exc:  # noqa: BLE001
+                return {"overrides": {}, "path": str(path), "error": f"{path.name} 解析失败，已忽略: {exc}"}
+    return {"overrides": {}, "path": ""}
+
+
 def load_selector_overrides(provider: str = DEFAULT_PROVIDER) -> Dict[str, Any]:
-    """bridge_workspace/selectors[.provider].json：覆盖插件里的默认选择器。以 _ 开头的键当注释忽略。"""
+    """合并两层覆盖：bridge_workspace/selectors[.provider].json（本机手改，优先）+ 远程/仓库层。以 _ 开头的键当注释忽略。"""
     provider = _norm_provider(provider)
     sel_file = _selectors_file_for(provider)
-    if not sel_file.is_file():
-        return {"rev": "0", "overrides": {}, "path": str(sel_file)}
-    try:
-        raw = json.loads(sel_file.read_text(encoding="utf-8-sig"))
-        if not isinstance(raw, dict):
-            raise ValueError("顶层必须是 JSON 对象")
-    except Exception as exc:  # noqa: BLE001
-        return {"rev": _selectors_rev(provider), "overrides": {}, "path": str(sel_file), "error": f"{sel_file.name} 解析失败，已忽略: {exc}"}
-    overrides = {k: v for k, v in raw.items() if not k.startswith("_") and isinstance(v, (list, str)) and v != []}
-    return {"rev": _selectors_rev(provider), "overrides": overrides, "path": str(sel_file)}
+    remote = _remote_selector_layer(provider)
+    result: Dict[str, Any] = {"rev": _selectors_rev(provider), "path": str(sel_file), "remote_path": remote["path"]}
+    user: Dict[str, Any] = {}
+    if sel_file.is_file():
+        try:
+            user = _clean_selector_dict(json.loads(sel_file.read_text(encoding="utf-8-sig")))
+        except Exception as exc:  # noqa: BLE001
+            result["error"] = f"{sel_file.name} 解析失败，已忽略: {exc}"
+    if remote.get("error"):
+        result["remote_error"] = remote["error"]
+    merged: Dict[str, Any] = dict(remote["overrides"])
+    for key, value in user.items():
+        if isinstance(value, list) and isinstance(merged.get(key), list):
+            merged[key] = list(dict.fromkeys([*value, *merged[key]]))
+        else:
+            merged[key] = value
+    result["overrides"] = merged
+    result["remote_keys"] = sorted(remote["overrides"])
+    if provider in remote_selectors_state:
+        result["remote_status"] = remote_selectors_state[provider]
+    return result
+
+
+def update_remote_selectors(provider: str) -> Dict[str, Any]:
+    """从 GitHub 拉 selectors/{provider}.json 写入工作区缓存。内容不变不改文件（不触发插件重载）。"""
+    provider = _norm_provider(provider)
+    info: Dict[str, Any] = {"provider": provider, "time": time.strftime("%Y-%m-%d %H:%M:%S"), "ok": False}
+    if not REMOTE_SELECTORS_URL or REMOTE_SELECTORS_URL.lower() == "off":
+        info["error"] = "已关闭（GEMINI_BRIDGE_SELECTORS_URL=off）"
+    else:
+        url = REMOTE_SELECTORS_URL.replace("{provider}", provider)
+        headers = {"User-Agent": "gemini-web-bridge", "Cache-Control": "no-cache"}
+        if REMOTE_SELECTORS_TOKEN:
+            headers["Authorization"] = f"token {REMOTE_SELECTORS_TOKEN}"
+        try:
+            with urlopen(Request(url, headers=headers), timeout=15) as response:  # noqa: S310
+                text = response.read().decode("utf-8-sig")
+            cleaned = _clean_selector_dict(json.loads(text))
+            cache = _remote_cache_file(provider)
+            old = cache.read_text(encoding="utf-8") if cache.is_file() else None
+            info.update(ok=True, url=url, keys=sorted(cleaned), changed=old != text)
+            if old != text:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_text(text, encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            hint = "（私有仓库请设置 GEMINI_BRIDGE_GITHUB_TOKEN，或 git pull 后使用本地仓库 selectors/ 文件）" if "404" in str(exc) or "401" in str(exc) else ""
+            info.update(url=url, error=f"{exc}{hint}")
+    remote_selectors_state[provider] = info
+    return info
+
+
+def _remote_selectors_loop() -> None:
+    while True:
+        for prov in SUPPORTED_PROVIDERS:
+            try:
+                update_remote_selectors(prov)
+            except Exception:  # noqa: BLE001
+                pass
+        time.sleep(max(0.25, REMOTE_REFRESH_HOURS) * 3600)
+
+
+def start_remote_selectors_updater() -> bool:
+    if not REMOTE_SELECTORS_URL or REMOTE_SELECTORS_URL.lower() == "off":
+        return False
+    threading.Thread(target=_remote_selectors_loop, name="remote-selectors", daemon=True).start()
+    return True
 
 
 def _stamp() -> str:
@@ -537,6 +647,8 @@ def _provider_status(provider: str, now: float) -> Dict[str, Any]:
         "online_workers": online_workers,
         "workers": workers_map,
         "selectors_rev": _selectors_rev(provider),
+        "fail_streak": st.get("fail_streak", 0),
+        "drift_alert": st.get("drift_alert", ""),
     }
 
 
@@ -559,6 +671,7 @@ def _status(provider: Optional[str] = None) -> Dict[str, Any]:
         "online_workers": cur["online_workers"],
         "workers": cur["workers"],
         "selectors_rev": cur["selectors_rev"],
+        "drift_alert": cur["drift_alert"],
         "providers": providers,
         "workspace": str(WORKSPACE),
     }
@@ -781,6 +894,7 @@ def _task_payload(job: Job, inline_refs: bool = True) -> Optional[dict]:
         "prompt_single_line": prompt_single_line,
         "temporary_chat": job.temporary_chat,
         "timeout_sec": job.timeout_sec,
+        "edits": list(job.edits),
         "references": references,
         "label": job.output_name or job.id,
         **_status(job.provider),
@@ -814,16 +928,26 @@ def runner_complete(payload: CompleteIn) -> dict:
         base = job.output_name or job.id
         paths: List[str] = []
         sizes: List[str] = []
-        for index, data in enumerate(decoded):
+        steps: List[int] = []
+        seen_in_step: Dict[int, int] = {}
+        for item, data in zip(payload.images, decoded):
+            step = item.step
+            index = seen_in_step.get(step, 0)
+            seen_in_step[step] = index + 1
             sizes.append(f"{image_size(data)}，{len(data) // 1024} KB")
-            name = base if index == 0 else f"{base}_{index + 1}"
+            stem = base if step == 0 else f"{base}_e{step}"
+            name = stem if index == 0 else f"{stem}_{index + 1}"
             final = out_dir / f"{name}.{sniff_ext(data)}"
             final.write_bytes(data)
             paths.append(str(final))
+            steps.append(step)
+        st_ok = runner_states[prov]
+        st_ok["fail_streak"] = 0
+        st_ok["drift_alert"] = ""
 
         wid = _norm_worker_id(payload.worker_id) or job.worker_id
         _touch_worker(prov, wid, time.time(), job_id="")
-        job.status, job.result_paths, job.finished_at = DONE, paths, time.time()
+        job.status, job.result_paths, job.result_steps, job.finished_at = DONE, paths, steps, time.time()
         store.save(job)
     return {**_status(prov), "success": True, "job_id": job.id, "result_paths": paths, "result_sizes": sizes}
 
@@ -899,12 +1023,32 @@ def runner_fail(payload: FailIn) -> dict:
             job.status, job.finished_at = FAILED, time.time()
         store.save(job)
         job_status = job.status
-    return {**_status(prov), "job_status": job_status, "snapshot_path": snapshot_path, **worker_pause_override}
+
+        # 连续「疑似页面改版」类失败：让插件自动跑一次诊断（10 分钟内最多一次），并在状态里给出预警
+        drift: Dict[str, Any] = {}
+        if payload.code in DRIFT_CODES:
+            st["fail_streak"] = st.get("fail_streak", 0) + 1
+            if st["fail_streak"] >= AUTODIAG_AFTER:
+                st["drift_alert"] = f"{label} 已连续 {st['fail_streak']} 次因页面元素问题失败（最近：{payload.code}），可能页面改版，请查看 diagnostics/ 最新报告"
+                if now - st.get("last_autodiag", 0.0) > AUTODIAG_COOLDOWN:
+                    st["last_autodiag"] = now
+                    drift["run_diagnose"] = True
+        elif payload.code not in ("quota", "challenge", "interrupted", "stopped", "manual"):
+            st["fail_streak"] = 0
+        drift["fail_streak"] = st.get("fail_streak", 0)
+    return {**_status(prov), "job_status": job_status, "snapshot_path": snapshot_path, **drift, **worker_pause_override}
 
 
 @app.get("/api/selectors")
 def get_selectors(provider: str = DEFAULT_PROVIDER) -> dict:
     return load_selector_overrides(provider)
+
+
+@app.post("/api/selectors/update")
+def selectors_update(provider: Optional[str] = None) -> dict:
+    targets = [_norm_provider(provider)] if provider else list(SUPPORTED_PROVIDERS)
+    return {"results": [update_remote_selectors(p) for p in targets]}
+
 
 
 @app.post("/api/runner/selectors/defaults")

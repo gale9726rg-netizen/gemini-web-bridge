@@ -1,0 +1,4 @@
+{
+  "_说明": "远程选择器（gemini）：网页改版时由维护者在 GitHub 上改这个文件，本地服务启动时及每 6 小时自动拉取，插件约 10 秒内热更新，无需重装插件。写法同 bridge_workspace/selectors.json：列表项会排到默认候选前面；本机 bridge_workspace 里的手改覆盖优先于这里。",
+  "_示例": {"generatedImage": ["新的图片容器 img"], "downloadText": "/下载完整尺寸|download full size/i"}
+}
