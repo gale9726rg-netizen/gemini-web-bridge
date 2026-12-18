@@ -5,15 +5,19 @@
     const s = String(text || "").replace(/\u00a0/g, " ");
     const base = now instanceof Date ? new Date(now.getTime()) : new Date(now || Date.now());
 
-    // 1) 相对时间：in 3 hours / in 45 minutes / 3 小时后 / 2小时30分钟后
-    let m = s.match(/in\s+(?:about\s+)?(\d+)\s*(hours?|hrs?|h)\b(?:\s*(?:and\s*)?(\d+)\s*(?:minutes?|mins?|m)\b)?/i);
+    // 1) 相对时间：in/after/wait 3 hours / 45 minutes / 30 seconds / 3 小时后 / 2小时30分钟后
+    let m = s.match(/(?:in|after|wait)\s+(?:about\s+)?(\d+)\s*(hours?|hrs?|h)\b(?:\s*(?:and\s*)?(\d+)\s*(?:minutes?|mins?|m)\b)?/i);
     if (m) return base.getTime() + (+m[1] * 60 + (+m[3] || 0)) * 60000;
-    m = s.match(/in\s+(?:about\s+)?(\d+)\s*(?:minutes?|mins?)\b/i);
+    m = s.match(/(?:in|after|wait)\s+(?:about\s+)?(\d+)\s*(?:minutes?|mins?)\b/i);
     if (m) return base.getTime() + +m[1] * 60000;
+    m = s.match(/(?:in|after|wait)\s+(?:about\s+)?(\d+)\s*(?:seconds?|secs?)\b/i);
+    if (m) return base.getTime() + +m[1] * 1000;
     m = s.match(/(\d+)\s*(?:个)?\s*小时\s*(?:(\d+)\s*分(?:钟)?)?\s*(?:后|之后|以后)/);
     if (m) return base.getTime() + (+m[1] * 60 + (+m[2] || 0)) * 60000;
     m = s.match(/(\d+)\s*分(?:钟)?\s*(?:后|之后|以后)/);
     if (m) return base.getTime() + +m[1] * 60000;
+    m = s.match(/(\d+)\s*秒(?:钟)?\s*(?:后|之后|以后)/);
+    if (m) return base.getTime() + +m[1] * 1000;
 
     // 2) 绝对时间：resets 07:42 / at 7:42 PM / tomorrow at 9 AM / 明天 07:42 / 下午 3:05 重置
     const tomorrow = /tomorrow|明天|明日/i.test(s);

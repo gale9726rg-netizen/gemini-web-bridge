@@ -16,6 +16,11 @@ const cases = [
   ["明天 08:00 后可以继续生成", at(26, 8, 0)],
   ["请在 2 小时 30 分钟后再试", now.getTime() + 150 * 60e3],
   ["请 40 分钟后再试", now.getTime() + 40 * 60e3],
+  ["You've hit the Plus plan limit for image generation. Resets after 7:42 PM.", at(25, 19, 42)],
+  ["Please wait 15 minutes before generating more images.", now.getTime() + 15 * 60e3],
+  ["Try again after 2 hours.", now.getTime() + 2 * 3600e3],
+  ["Please try again in 45 seconds.", now.getTime() + 45e3],
+  ["请 30 秒后再试", now.getTime() + 30e3],
   ["You've reached your image generation limit.", 0],
 ];
 let failed = 0;

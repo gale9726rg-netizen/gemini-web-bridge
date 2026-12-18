@@ -1,37 +1,60 @@
 # Gemini Web Bridge
 
-通用的「浏览器插件自动操控 Gemini 网页端生图」小工具。
-任何工作流只管提交 **提示词**（参考图可选，0 张或多张都行），拿回 **图片文件路径**。
-图片按 Gemini 给的原图原样保存，不裁切、不转码、不限尺寸；尺寸和比例写在提示词里由 Gemini 决定。
+通用的「浏览器插件自动操控 **Gemini（默认） / ChatGPT** 网页端生图」小工具。
+任何工作流只管提交 **提示词**（参考图可选，0 张或多张都行；默认走 Gemini，需要时传 `provider="chatgpt"` 切到 ChatGPT），拿回 **图片文件路径**。
+图片按原图原样保存，不裁切、不转码、不限尺寸；尺寸和比例写在提示词里由模型决定。
 
 ```
-你的工作流 ──HTTP/Python──▶ 本地桥接服务 ◀──轮询── Chrome 插件 ──操控──▶ gemini.google.com
-   (submit / wait)          (任务队列+存图)         (临时对话/传图/写提示词/抓图)
+你的工作流 ──HTTP/Python──▶ 本地桥接服务 ◀──轮询── Chrome 插件 ──操控──▶ gemini.google.com（默认）
+   (submit / wait)          (任务队列+存图)         (各站点按 provider 领任务)  └─ chatgpt.com（可选）
 ```
 
 ## 1. 安装（一次）
 
+### 1.1 安装 Python 依赖
+
 ```powershell
-cd D:\AIWorkSpace\gemini-web-bridge
+cd D:\AIWorkSpace\通用工具\gemini-web-bridge
 python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Chrome（或 Ego 等 Chromium 浏览器）→ 扩展程序 → 开启开发者模式 → 加载已解压的扩展 → 选 `extension` 文件夹。
-**旧的 Banner 插件请先停用**，两个同时注入 Gemini 页面会互相抢输入框。
+### 1.2 加载浏览器插件（Chrome / Ego 等 Chromium 浏览器）
+
+1. 在浏览器地址栏输入 `chrome://extensions/` 并回车，打开「扩展程序」管理页。
+2. 打开页面右上角的 **「开发者模式」** 开关。
+3. 点击左上角 **「加载已解压的扩展程序」**，选中本项目的 `extension` 目录（**注意选到 `extension` 这一层，该目录下直接包含 `manifest.json`**）：
+
+```text
+D:\AIWorkSpace\通用工具\gemini-web-bridge\extension
+```
+
+4. 确认扩展列表中出现 **`Gemini & ChatGPT Web Bridge Runner`**（版本与当前仓库一致，如 `1.0.0`）且开关已启用。
+5. 打开或刷新 `https://gemini.google.com/app`（若使用 ChatGPT 则打开 `https://chatgpt.com/`），页面右下角出现悬浮控制面板即说明加载成功。
+6. **后续更新代码后如何生效**：回到 `chrome://extensions/`，点击该扩展卡片上的 **刷新（↻）** 按钮重载，再刷新已打开的 Gemini / ChatGPT 页面即可，无需删除重装。
 
 ## 2. 每次使用
 
 ```powershell
-.\start.ps1 -Open          # 启动服务并打开 https://gemini.google.com/app?bridge=1
+.\start.ps1 -Open                       # 默认启动服务并打开 Gemini (https://gemini.google.com/app?bridge=1)
+.\start.ps1 -Open -Provider chatgpt     # 打开 ChatGPT 临时对话页 (https://chatgpt.com/?temporary-chat=true&bridge=1)
+.\start.ps1 -Open -Provider both        # 同时打开 Gemini 和 ChatGPT 两个标签页，各自领对应任务
 ```
 
-Gemini 页面右下角出现「Gemini Web Bridge」面板：点 **开始**（或带 `?bridge=1` 打开、或勾「自动」）。
-插件空闲时每 5 秒问一次队列，有任务就自动执行，页面可以一直开着。
+页面右下角出现「Gemini Web Bridge」或「ChatGPT Web Bridge」面板：点 **开始**（或带 `?bridge=1` 打开、或勾「自动」）。
+面板自带**当前批次实时进度条**（显示总任务数、已完成数、失败数与百分比，折叠时标题栏显示 `已完成/总数` 徽章，多窗口并发时还会显示 `N并发` 徽章，刷新后自动保持）。插件空闲时每 5 秒问一次队列，有任务就自动执行，页面可以一直开着。
 
-**第一次用 / Gemini 改版后，先点面板上的「诊断」**：逐项检查输入框、新对话、临时对话、上传、生成图、下载按钮能否定位，
-结果显示在面板里，同时存到 `bridge_workspace/diagnostics/` 并复制到剪贴板。建议先在 Gemini 里手动生成一张图再点诊断，这样生成图和下载按钮也能一起检测。
-命令行查看：`python -m gemini_bridge diag`。
+### 多账号多窗口并发
+
+支持同时打开多个不同账号的浏览器窗口连到同一个本地服务（`127.0.0.1:8765`），自动并行分担队列任务且**不会重复派发**：
+
+- **推荐方式**：为每个账号建立独立 Chrome 配置文件（Profile），各自加载同一份 `extension` 目录并打开独立可见窗口（避免最小化导致浏览器休眠标签页）；也支持同一 Profile 下多开 `/u/0`、`/u/1` 独立窗口。
+- **自动隔离**：每个窗口自动生成独立 `worker_id`（保存在 `sessionStorage`，刷新不变）。单个账号触发额度用完（`quota`）或验证（`challenge`）时，**只暂停该窗口**，其他账号窗口继续自动消化剩余队列；同 Profile 并发下载通过后台 FIFO 捕获槽队列串行落盘，不互相顶掉、不串图。
+- **按窗口控制**：`python -m gemini_bridge status` 可查看各在线窗口状态；`python -m gemini_bridge pause/resume -p gemini -w <worker_id>` 可单独暂停/恢复指定窗口（不传 `-w` 则作用于整个站点）。
+
+**第一次用 / 页面改版后，先点面板上的「诊断」**：逐项检查输入框、新对话、临时对话、上传、生成图、下载按钮能否定位，
+结果显示在面板里，同时存到 `bridge_workspace/diagnostics/` 并复制到剪贴板。建议先在页面里手动生成一张图再点诊断，这样生成图和下载按钮也能一起检测。
+命令行查看：`python -m gemini_bridge diag [--provider chatgpt]`。
 
 ## 3. 从工作流里调用
 
@@ -39,21 +62,24 @@ Gemini 页面右下角出现「Gemini Web Bridge」面板：点 **开始**（或
 ```python
 from gemini_bridge import GeminiBridgeClient
 bridge = GeminiBridgeClient()
-paths = bridge.generate("提示词…")                                    # 纯提示词
+paths = bridge.generate("提示词…")                                    # 默认走 Gemini
 paths = bridge.generate("提示词…", reference_images=["D:/refs/a.jpg"],  # 带参考图
                         output_dir="D:/out", output_name="a_hero")
+paths = bridge.generate("提示词…", provider="chatgpt", output_dir="D:/out")  # 显式指定走 ChatGPT
 ```
 批量：`bridge.submit_many([...])` 之后 `bridge.wait(ids)`。
 
 **命令行**
 ```powershell
-python -m gemini_bridge gen "提示词或 prompt.txt" -o D:/out -n a_hero
-python -m gemini_bridge gen "提示词" -r D:/refs/a.jpg -r D:/refs/b.jpg -o D:/out   # 参考图可选、可多张
+python -m gemini_bridge gen "提示词或 prompt.txt" -o D:/out -n a_hero                # 默认 Gemini
+python -m gemini_bridge gen "提示词" -p chatgpt -o D:/out -n a_hero                  # 指定 ChatGPT
+python -m gemini_bridge gen "提示词" -r D:/refs/a.jpg -r D:/refs/b.jpg -o D:/out     # 参考图可选、可多张
 python -m gemini_bridge batch jobs.json --wait
 python -m gemini_bridge import-txt D:/AIWorkSpace/Banner更新/gemini_workspace/tableware/ready   # 兼容旧 .txt 任务
 python -m gemini_bridge status | list | retry <id> | cancel <id> | pause | resume
-python -m gemini_bridge diag                 # 最近一次诊断报告
-python -m gemini_bridge selectors [--init]   # 查看 / 生成选择器覆盖文件
+python -m gemini_bridge diag [-p chatgpt]                 # 最近一次诊断报告
+python -m gemini_bridge selectors [--init] [-p chatgpt]   # 查看 / 生成选择器覆盖文件
+python -m gemini_bridge prune [--days 30]                 # 清理旧历史任务 JSON、日志与现场（不删输出图）
 ```
 
 **任何语言（HTTP）**：`POST http://127.0.0.1:8765/api/jobs`，轮询 `GET /api/jobs/{id}` 直到 `status` 为 `done`，读 `result_paths`。
@@ -63,6 +89,7 @@ python -m gemini_bridge selectors [--init]   # 查看 / 生成选择器覆盖文
 | 字段 | 默认 | 说明 |
 |---|---|---|
 | prompt | 必填 | 提示词（换行会自动压成一行再写入） |
+| provider | `"gemini"` | 生图站点：`"gemini"`（默认）或 `"chatgpt"`；两个站点状态、限额暂停、选择器互不干扰 |
 | reference_images | [] | 可选。本地图片路径，可多张，单张 ≤15MB；为空就是纯提示词生图 |
 | output_dir / output_name | 工作区 outputs / 任务 id | 结果位置；扩展名按图片实际格式；多图时追加 `_2`、`_3` |
 | temporary_chat | true | 每个任务开新的临时对话 |
@@ -79,8 +106,8 @@ python -m gemini_bridge selectors [--init]   # 查看 / 生成选择器覆盖文
 - **拒绝/无图**：回复结束 20 秒仍无图 → 记 `refused` / `no_image`，按次数重试。
 - **参考图上传三连**：粘贴 → 文件选择框 → 拖放，依次尝试，并以输入区出现缩略图为准；上传未完成不会点发送。
 - **等图**：用 MutationObserver 监听页面，出图即响应；图片 2.5 秒不再变化才算定稿，避免抓到占位图。
-- **取原图三级兜底**：① googleusercontent 地址换成 `=s0` 取原尺寸 → ② 点 Gemini 自带的「下载完整尺寸」按钮，插件截住这次下载（不会在下载文件夹留文件）→ ③ 页面显示的图。日志会写明用了哪种方式和图片像素。
-- **日志落盘**：面板日志自动写到 `bridge_workspace/logs/runner-日期.log`；面板「复制日志」可一键复制。
+- **取原图三级兜底**：① googleusercontent 地址换成 `=s0` 取原尺寸 → ② 点 Gemini 自带的「下载完整尺寸」按钮，通过 `onCreated` + `onChanged` + `downloads.search` 三路截获（兼容 `blob:null` 沙箱下载，落盘读取后自动删除下载目录临时文件）→ ③ 页面显示的图。日志会写明用了哪种方式和图片像素。
+- **日志落盘与清理**：面板日志自动写到 `bridge_workspace/logs/runner-日期.log`；面板「复制日志」可一键复制，「清空日志」可清理当前面板日志与缓存并重新开始记录（不删历史磁盘日志）。
 - **失败现场**：每次失败把出错步骤、输入区和最后一条回复的 HTML 存到 `bridge_workspace/failures/`，发给开发者即可定位。
 - **刷新不中断**：Gemini 开临时对话会整页刷新，插件刷新后自动续做当前任务，面板日志保留（最多 200 行，按标签页）。
 - **退回当前**：面板上的按钮可把卡住的任务退回队列。
@@ -97,7 +124,8 @@ python -m gemini_bridge selectors [--init]   # 查看 / 生成选择器覆盖文
 ## 6. 测试
 
 ```powershell
-python -m pytest -q tests      # 不需要浏览器，模拟插件跑完整流程（装了 node 会顺带测额度时间解析）
+python -m pytest -q tests               # 不需要浏览器，模拟插件跑完整流程（已自动包含进度条、多站点隔离、额度解析与官方下载捕获测试）
+node tests/download_capture.test.js     # 也可单独校验官方下载按钮三路捕获与域名/MIME 白名单逻辑
 ```
 
 ## 7. 示例
@@ -109,7 +137,11 @@ python -m pytest -q tests      # 不需要浏览器，模拟插件跑完整流�
 
 ## 更新记录
 
-- **0.4.0**：适配 2026-12-08 上线的 Nano Banana 3 新版生图界面。一次多张图（免费 4 张、Pro/Ultra 10 张）全部逐张取回，按 `名字.png / 名字_2.png …` 保存；等图时要求所有占位/加载消失且图片集合 3 秒不变。取图一律先点「这张图自己的」下载完整尺寸按钮（找不到再试「更多」菜单里的下载），保证透明背景拿到带透明通道的 PNG；之后才是 `=s0` 和页面图。开任务和取图前自动关闭误开的全屏编辑器/灯箱。保存日志显示宽高并标注「含透明通道」。诊断新增每张图的下载按钮检测（`hints.response_images`）和遮挡检测。新增选择器键：`imageLoading`、`imageMoreButton`、`overlay`、`overlayCloseButton`、`downloadMenuText`，均可在 `selectors.json` 热覆盖。
+- **1.1.0**：支持多账号多窗口并发执行不重复派发：服务端与扩展引入标签页级 `worker_id`，按窗口隔离 `quota` 限额暂停与 `challenge` 验证暂停（单账号触限不影响其他账号继续消化队列），`status` 新增在线并发窗口统计、HUD 标题栏新增 `N并发` 徽章、`pause/resume` 支持 `-w <worker_id>`；`background.js` 升级为 FIFO 下载捕获槽队列并监听标签页关闭自动释放，同浏览器 Profile 下多窗口并发出图也不会互相顶掉或串图。
+- **1.0.0**：正式发布 1.0 稳定版。HUD 面板新增「清空日志」按钮（清空面板日志、未上报缓冲与 `sessionStorage` 缓存并重新记录，递增 `logEpoch` 防止在途失败回填）；将 `download_capture.test.js` 纳入 `pytest` 统一回归测试；整合多站点适配（Gemini 默认 / ChatGPT 可选）、实时任务进度条、官方满血原图三路捕获（兼容 `blob:null` 沙箱下载与落盘自动清理）及 SPA 新对话稳定切换，完成真实业务工作流（`Banner更新`）端到端实测验收。
+- **0.4.2**：修复 Gemini 切新对话时误点 `<gem-nav-list-item>` 外层容器导致整页刷新并丢失浏览器 `userActivation` 激活态的问题（优先命中内部 `<a>`/`<button>` 并增加首页入口 SPA 兜底），避免第 2 张起官方 `blob:null` 沙箱下载被 Chrome 静默拦截。
+- **0.4.1**：修复官方下载按钮取图漏捕获问题（兼容 `blob:` 子域名、`data:application/octet-stream`、`ggpht.com`/`googleapis.com` 与延迟填充的 `finalUrl`/`filename`/`mime`，增加 `onChanged` + `downloads.search` 兜底轮询防止 MV3 Service Worker 休眠，点击前等待下载按钮可用）；HUD 面板与服务端新增当前批次实时任务进度条（显示总任务数、已完成数、失败数与百分比，刷新后自动恢复）。
+- **0.4.0**：支持多站点适配（默认仍为 **Gemini**，新增可选 **ChatGPT** `provider="chatgpt"`）：扩展拆分为通用执行引擎 + 站点适配器（`providers/gemini.js`、`providers/chatgpt.js`），按站点隔离队列领取、限额暂停、选择器热更新（`selectors.chatgpt.json`）、日志与诊断；ChatGPT 适配渐进式高清图等待、ProseMirror 输入、自动开启「创建图片」工具及 Cloudflare/登录验证自动暂停保护。
 - **0.3.3**：临时对话改为「先到空白新对话页 → 等临时对话按钮 → 点里面的 button（不再误点外层 div）」，点新对话没变空白或按钮没出现时整页跳到 `/app` 重来（最多 3 次）；点临时对话前记下 `temp_clicked`，刷新后不会重复点。官方下载取图：blob 地址会被 Gemini 立刻作废，改为让 Chrome 下载落盘，本地服务按路径读取并删除临时文件；保存日志附带宽高与大小。
 - **0.3.2**：每个任务独立临时对话不怕整页刷新：面板日志和未上传日志存在标签页 sessionStorage，刷新后自动接上；开对话前把任务记下，刷新后凭 `/api/runner/resume/{id}` 续做同一个任务（不重新领、不等锁超时）；若在出图阶段意外刷新，任务以 `interrupted` 退回队列且不计失败次数。
 
