@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import mimetypes
 import os
@@ -185,6 +186,19 @@ for _prov in SUPPORTED_PROVIDERS:
 runner_state = runner_states[DEFAULT_PROVIDER]
 
 app = FastAPI(title="Gemini Web Bridge", version=__version__)
+
+
+@app.middleware("http")
+async def _token_guard(request, call_next):
+    """设置了 GEMINI_BRIDGE_TOKEN 时，除健康检查外都要带口令（防本机其他程序随意调用）。"""
+    token = BRIDGE_TOKEN
+    path = request.url.path
+    if token and path.startswith("/api/") and path != "/api/health" and request.method != "OPTIONS":
+        given = request.headers.get("x-bridge-token") or request.query_params.get("token") or ""
+        if not hmac.compare_digest(given, token):
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"detail": "需要访问口令：请求头 X-Bridge-Token（插件面板与客户端用 GEMINI_BRIDGE_TOKEN 配置）"}, status_code=401)
+    return await call_next(request)
 # 插件通过 background 代理请求，一般不需要 CORS；保留以便调试页面直接访问
 app.add_middleware(
     CORSMiddleware,
@@ -210,6 +224,10 @@ def _defaults_selectors_file_for(provider: str) -> Path:
     provider = _norm_provider(provider)
     return WORKSPACE / ("selectors.default.json" if provider == DEFAULT_PROVIDER else f"selectors.{provider}.default.json")
 
+
+DEDUPE_WINDOW = float(os.environ.get("GEMINI_BRIDGE_DEDUPE_WINDOW", "1800"))
+# 可选访问口令：设置后除 /api/health 外的接口都要带请求头 X-Bridge-Token（或 ?token=）
+BRIDGE_TOKEN = os.environ.get("GEMINI_BRIDGE_TOKEN", "")
 
 # 这些失败码大多是页面元素找不到/没反应，连续出现通常意味着网页改版
 DRIFT_CODES = {"editor", "send", "upload", "no_image", "timeout", "temporary_chat", "error"}
@@ -247,6 +265,10 @@ class JobIn(BaseModel):
     metadata: Dict[str, Any] = Field(default_factory=dict)
     # 多轮修图：首轮出图后，在同一对话里依次发送这些修改指令，每一轮的图都保存（名字_e1、名字_e2…）
     edits: List[str] = Field(default_factory=list, max_length=20)
+    # 同名输出默认不覆盖（自动加 _v2、_v3）；true 时直接覆盖
+    overwrite: bool = False
+    # 去重键：同一个键在窗口期内（默认 30 分钟）已有未失败的任务时，直接返回那个任务，不重复入队（AI 超时重试时防重复耗额度）
+    dedupe_key: Optional[str] = Field(None, max_length=200)
 
 
 class ImageIn(BaseModel):
@@ -255,6 +277,12 @@ class ImageIn(BaseModel):
     # 插件让 Chrome 把官方下载落到本机后传来的绝对路径；服务读完即删
     local_path: Optional[str] = None
     step: int = Field(0, ge=0, le=20)   # 0=首轮，k=第 k 条修改指令
+
+
+class PartialIn(BaseModel):
+    job_id: str
+    images: List[ImageIn]
+    worker_id: str = ""
 
 
 class CompleteIn(BaseModel):
@@ -425,6 +453,11 @@ def _validate_job(payload: JobIn) -> Job:
             raise HTTPException(400, f"参考图不存在: {raw}")
         if path.stat().st_size > MAX_REF_MB * 1024 * 1024:
             raise HTTPException(400, f"参考图超过 {MAX_REF_MB} MB: {raw}")
+        with path.open("rb") as fh:
+            head = fh.read(16)
+        if detect_ext(head) is None:
+            # 只接受真实图片（按文件头判断），防止把密钥、配置等任意本地文件当参考图传到网页
+            raise HTTPException(400, f"参考图不是 png/jpg/webp/gif 图片（按文件内容判断）: {raw}")
         refs.append(str(path))
     edits = [e.strip() for e in payload.edits if e and e.strip()]
     data = payload.model_dump()
@@ -433,7 +466,83 @@ def _validate_job(payload: JobIn) -> Job:
         data["temporary_chat"] = TEMP_CHAT_DEFAULTS.get(data.get("provider") or DEFAULT_PROVIDER, True)
     data["reference_images"] = refs
     data["output_name"] = _safe_name(payload.output_name) if payload.output_name else ""
+    data["dedupe_key"] = (payload.dedupe_key or "").strip()
     return Job(**data)
+
+
+def _find_duplicate(job: Job) -> Optional[Job]:
+    if not job.dedupe_key:
+        return None
+    now = time.time()
+    for other in store.list():
+        if other.dedupe_key == job.dedupe_key and other.status not in (FAILED, CANCELLED) and now - other.created_at < DEDUPE_WINDOW:
+            return other
+    return None
+
+
+_IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+
+
+def _unique_stem(out_dir: Path, stem: str, overwrite: bool, taken: set) -> str:
+    """默认不覆盖已有文件：同名（任何图片扩展名）已存在就依次试 _v2、_v3…"""
+    def exists(name: str) -> bool:
+        return name in taken or any((out_dir / f"{name}{ext}").exists() for ext in _IMG_EXTS)
+    if overwrite and stem not in taken:
+        return stem
+    if not exists(stem):
+        return stem
+    n = 2
+    while exists(f"{stem}_v{n}"):
+        n += 1
+    return f"{stem}_v{n}"
+
+
+def _save_images(job: Job, items: List["ImageIn"], decoded: List[bytes]) -> Dict[str, List]:
+    """按轮次命名保存：首轮 名字、名字_2…；第 k 轮 名字_ek、名字_ek_2…；与已保存的（分轮回传）接续编号。"""
+    out_dir = store.output_dir_for(job)
+    base = job.output_name or job.id
+    seen_in_step: Dict[int, int] = {}
+    for step in job.result_steps:
+        seen_in_step[step] = seen_in_step.get(step, 0) + 1
+    taken = {Path(p).stem for p in job.result_paths}
+    paths: List[str] = []
+    sizes: List[str] = []
+    steps: List[int] = []
+    for item, data in zip(items, decoded):
+        step = item.step
+        index = seen_in_step.get(step, 0)
+        seen_in_step[step] = index + 1
+        stem = base if step == 0 else f"{base}_e{step}"
+        name = _unique_stem(out_dir, stem if index == 0 else f"{stem}_{index + 1}", job.overwrite, taken)
+        taken.add(name)
+        final = out_dir / f"{name}.{sniff_ext(data)}"
+        final.write_bytes(data)
+        paths.append(str(final))
+        sizes.append(f"{image_size(data)}，{len(data) // 1024} KB")
+        steps.append(step)
+    job.result_paths = [*job.result_paths, *paths]
+    job.result_steps = [*job.result_steps, *steps]
+    if steps:
+        job.completed_step = max(job.completed_step, max(steps))
+    return {"paths": paths, "sizes": sizes, "steps": steps}
+
+
+def _effective_refs(job: Job) -> List[str]:
+    """多轮修图已保存过部分轮次时，重试改用上一轮结果作参考图，从下一轮接着改。"""
+    if job.edits and 0 <= job.completed_step < len(job.edits):
+        last = [p for p, s in zip(job.result_paths, job.result_steps) if s == job.completed_step]
+        if last and Path(last[0]).is_file():
+            return [last[0]]
+    return list(job.reference_images)
+
+
+def _continuation(job: Job) -> Optional[Dict[str, Any]]:
+    if job.edits and 0 <= job.completed_step < len(job.edits):
+        last = [p for p, s in zip(job.result_paths, job.result_steps) if s == job.completed_step]
+        if last and Path(last[0]).is_file():
+            nxt = job.completed_step + 1
+            return {"step_offset": nxt, "prompt": job.edits[nxt - 1], "edits": job.edits[nxt:]}
+    return None
 
 
 def _decode_image(item: ImageIn, provider: str = DEFAULT_PROVIDER) -> bytes:
@@ -719,6 +828,9 @@ def workspace_prune(payload: PruneIn) -> dict:
 def create_job(payload: JobIn) -> dict:
     job = _validate_job(payload)
     with store.lock:
+        dup = _find_duplicate(job)
+        if dup:
+            return {**dup.public(), "deduplicated": True}
         store.save(job)
         _sync_batch_active(job.provider)
     return job.public()
@@ -727,14 +839,20 @@ def create_job(payload: JobIn) -> dict:
 @app.post("/api/jobs/batch")
 def create_jobs(payload: List[JobIn]) -> List[dict]:
     jobs = [_validate_job(item) for item in payload]   # 先全部校验，避免半批入队
+    out: List[dict] = []
     with store.lock:
         touched_providers = set()
         for job in jobs:
+            dup = _find_duplicate(job)
+            if dup:
+                out.append({**dup.public(), "deduplicated": True})
+                continue
             store.save(job)
             touched_providers.add(job.provider)
+            out.append(job.public())
         for prov in touched_providers:
             _sync_batch_active(prov)
-    return [job.public() for job in jobs]
+    return out
 
 
 @app.get("/api/jobs")
@@ -767,6 +885,9 @@ def retry_job(job_id: str) -> dict:
         if not job:
             raise HTTPException(404, "任务不存在")
         job.status, job.attempts, job.worker_id, job.error, job.error_code, job.started_at, job.finished_at = QUEUED, 0, "", "", "", 0.0, 0.0
+        if _continuation(job) is None:
+            # 不是「多轮修图做到一半」的情况：从头重做，清掉旧结果记录（已保存的文件不删，新结果不会覆盖它们）
+            job.result_paths, job.result_steps, job.completed_step = [], [], -1
         store.save(job)
         _sync_batch_active(job.provider)
         return job.public()
@@ -866,9 +987,10 @@ def runner_reference(job_id: str, index: int) -> dict:
             runner_states[job.provider]["last_seen"] = time.time()
     if not job:
         raise HTTPException(404, "任务不存在")
-    if index < 0 or index >= len(job.reference_images):
+    refs = _effective_refs(job)
+    if index < 0 or index >= len(refs):
         raise HTTPException(404, "参考图索引越界")
-    path = Path(job.reference_images[index])
+    path = Path(refs[index])
     if not path.is_file():
         raise HTTPException(404, f"参考图已不存在: {path}")
     raw = path.read_bytes()
@@ -884,7 +1006,8 @@ def runner_reference(job_id: str, index: int) -> dict:
 
 def _task_payload(job: Job, inline_refs: bool = True) -> Optional[dict]:
     references = []
-    for index, path_str in enumerate(job.reference_images):
+    cont = _continuation(job)
+    for index, path_str in enumerate(_effective_refs(job)):
         path = Path(path_str)
         if not path.is_file():
             with store.lock:
@@ -897,21 +1020,47 @@ def _task_payload(job: Job, inline_refs: bool = True) -> Optional[dict]:
             item["data_url"] = f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode()}"
         references.append(item)
 
-    prompt_single_line = re.sub(r"\s+", " ", job.prompt).strip()
+    prompt = cont["prompt"] if cont else job.prompt
+    prompt_single_line = re.sub(r"\s+", " ", prompt).strip()
     return {
         "has_task": True,
         "job_id": job.id,
         "provider": job.provider,
         "attempt": job.attempts,
-        "prompt": job.prompt,
+        "prompt": prompt,
         "prompt_single_line": prompt_single_line,
         "temporary_chat": job.temporary_chat,
         "timeout_sec": job.timeout_sec,
-        "edits": list(job.edits),
+        "edits": cont["edits"] if cont else list(job.edits),
+        "step_offset": cont["step_offset"] if cont else 0,
         "references": references,
         "label": job.output_name or job.id,
         **_status(job.provider),
     }
+
+
+@app.post("/api/runner/partial")
+def runner_partial(payload: PartialIn) -> dict:
+    """多轮修图：每轮出图后先保存，任务继续执行；之后失败重试时从下一轮接着做。"""
+    with store.lock:
+        job = store.get(payload.job_id)
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        prov = job.provider
+        _touch_worker(prov, _norm_worker_id(payload.worker_id) or job.worker_id, time.time())
+        if job.status != RUNNING:
+            return {"success": False, "ignored": True, "status": job.status}
+    if not payload.images:
+        raise HTTPException(400, "images 为空")
+    decoded = [_decode_image(item, provider=prov) for item in payload.images]
+    with store.lock:
+        job = store.get(payload.job_id)
+        if not job or job.status != RUNNING:
+            return {"success": False, "ignored": True, "status": job.status if job else "missing"}
+        saved = _save_images(job, payload.images, decoded)
+        job.started_at = time.time()   # 续租：多轮任务按轮续期，避免被当成掉线回收
+        store.save(job)
+    return {"success": True, "job_id": job.id, "saved_paths": saved["paths"], "saved_sizes": saved["sizes"], "completed_step": job.completed_step}
 
 
 @app.post("/api/runner/complete")
@@ -927,7 +1076,7 @@ def runner_complete(payload: CompleteIn) -> dict:
             return {"success": True, "ignored": True, "status": job.status}
         if job.status != RUNNING:
             return {"success": False, "ignored": True, "status": job.status}
-    if not payload.images:
+    if not payload.images and not job.result_paths:
         raise HTTPException(400, "images 为空")
 
     decoded = [_decode_image(item, provider=prov) for item in payload.images]
@@ -937,30 +1086,17 @@ def runner_complete(payload: CompleteIn) -> dict:
             raise HTTPException(404, "任务不存在")
         if job.status != RUNNING:
             return {"success": job.status in FINAL_STATES, "ignored": True, "status": job.status}
-        out_dir = store.output_dir_for(job)
-        base = job.output_name or job.id
-        paths: List[str] = []
-        sizes: List[str] = []
-        steps: List[int] = []
-        seen_in_step: Dict[int, int] = {}
-        for item, data in zip(payload.images, decoded):
-            step = item.step
-            index = seen_in_step.get(step, 0)
-            seen_in_step[step] = index + 1
-            sizes.append(f"{image_size(data)}，{len(data) // 1024} KB")
-            stem = base if step == 0 else f"{base}_e{step}"
-            name = stem if index == 0 else f"{stem}_{index + 1}"
-            final = out_dir / f"{name}.{sniff_ext(data)}"
-            final.write_bytes(data)
-            paths.append(str(final))
-            steps.append(step)
+        saved = _save_images(job, payload.images, decoded)
+        sizes = saved["sizes"]
+        paths = list(job.result_paths)
+        steps = list(job.result_steps)
         st_ok = runner_states[prov]
         st_ok["fail_streak"] = 0
         st_ok["drift_alert"] = ""
 
         wid = _norm_worker_id(payload.worker_id) or job.worker_id
         _touch_worker(prov, wid, time.time(), job_id="")
-        job.status, job.result_paths, job.result_steps, job.finished_at = DONE, paths, steps, time.time()
+        job.status, job.finished_at = DONE, time.time()
         store.save(job)
     return {**_status(prov), "success": True, "job_id": job.id, "result_paths": paths, "result_sizes": sizes}
 

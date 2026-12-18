@@ -17,6 +17,7 @@ from typing import Any, Dict, Iterable, List, Optional
 import requests
 
 DEFAULT_URL = os.environ.get("GEMINI_BRIDGE_URL", "http://127.0.0.1:8765")
+DEFAULT_TOKEN = os.environ.get("GEMINI_BRIDGE_TOKEN", "")
 
 
 class BridgeError(RuntimeError):
@@ -26,10 +27,13 @@ class BridgeError(RuntimeError):
 
 
 class GeminiBridgeClient:
-    def __init__(self, base_url: str = DEFAULT_URL, timeout: float = 30):
+    def __init__(self, base_url: str = DEFAULT_URL, timeout: float = 30, token: Optional[str] = None):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._session = requests.Session()
+        token = DEFAULT_TOKEN if token is None else token
+        if token:
+            self._session.headers["X-Bridge-Token"] = token
 
     def close(self) -> None:
         self._session.close()

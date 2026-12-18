@@ -705,3 +705,65 @@ def test_ai_guide_served(client):
     c, _ = client
     res = c.get("/api/guide").json()
     assert "多轮修图" in res["guide"] and "drift_alert" in res["guide"] and "runner_online" in res["status"]
+
+
+def test_reference_must_be_real_image(client):
+    c, tmp = client
+    secret = tmp / "id_ed25519.png"          # 扩展名伪装成图片也不行，按文件内容判断
+    secret.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nxxx", encoding="utf-8")
+    res = c.post("/api/jobs", json={"prompt": "x", "reference_images": [str(secret)]})
+    assert res.status_code == 400 and "不是" in res.json()["detail"]
+
+
+def test_outputs_never_overwrite_by_default(client):
+    c, tmp = client
+    out = tmp / "out"
+    names = []
+    for i in range(2):
+        job = c.post("/api/jobs", json={"prompt": f"p{i}", "output_dir": str(out), "output_name": "hero"}).json()
+        c.get("/api/runner/next")
+        names += [Path(p).name for p in c.post("/api/runner/complete", json={"job_id": job["id"], "images": [{"data_url": data_url(PNG)}]}).json()["result_paths"]]
+    assert names == ["hero.png", "hero_v2.png"]
+    job = c.post("/api/jobs", json={"prompt": "p3", "output_dir": str(out), "output_name": "hero", "overwrite": True}).json()
+    c.get("/api/runner/next")
+    assert Path(c.post("/api/runner/complete", json={"job_id": job["id"], "images": [{"data_url": data_url(PNG)}]}).json()["result_paths"][0]).name == "hero.png"
+
+
+def test_dedupe_key_returns_existing_job(client):
+    c, _ = client
+    a = c.post("/api/jobs", json={"prompt": "x", "dedupe_key": "k1"}).json()
+    b = c.post("/api/jobs", json={"prompt": "x", "dedupe_key": "k1"}).json()
+    assert b["id"] == a["id"] and b["deduplicated"] is True
+    batch = c.post("/api/jobs/batch", json=[{"prompt": "x", "dedupe_key": "k1"}, {"prompt": "y", "dedupe_key": "k2"}]).json()
+    assert batch[0]["id"] == a["id"] and "deduplicated" not in batch[1]
+    c.post(f"/api/jobs/{a['id']}/cancel")
+    assert c.post("/api/jobs", json={"prompt": "x", "dedupe_key": "k1"}).json()["id"] != a["id"]   # 已取消的不算
+
+
+def test_multi_turn_partial_save_and_continue_after_failure(client):
+    c, tmp = client
+    job = c.post("/api/jobs", json={"prompt": "a chair", "edits": ["red", "add lamp", "zoom out"], "output_dir": str(tmp / "out"), "output_name": "chair", "max_attempts": 3}).json()
+    t = c.get("/api/runner/next").json()
+    assert t["step_offset"] == 0 and t["edits"] == ["red", "add lamp", "zoom out"]
+    r0 = c.post("/api/runner/partial", json={"job_id": job["id"], "images": [{"data_url": data_url(PNG), "step": 0}]}).json()
+    r1 = c.post("/api/runner/partial", json={"job_id": job["id"], "images": [{"data_url": data_url(PNG), "step": 1}]}).json()
+    assert r1["completed_step"] == 1 and Path(r0["saved_paths"][0]).name == "chair.png"
+    c.post("/api/runner/fail", json={"job_id": job["id"], "error": "x", "code": "timeout"})     # 第 2 轮失败
+    t2 = c.get("/api/runner/next").json()
+    assert t2["step_offset"] == 2 and t2["prompt"] == "add lamp" and t2["edits"] == ["zoom out"]
+    ref = c.get(f"/api/runner/jobs/{job['id']}/references/0").json()
+    assert ref["name"] == "chair_e1.png"                                                    # 用上一轮结果当参考图
+    c.post("/api/runner/partial", json={"job_id": job["id"], "images": [{"data_url": data_url(PNG), "step": 2}]})
+    done = c.post("/api/runner/complete", json={"job_id": job["id"], "images": [{"data_url": data_url(PNG), "step": 3}]}).json()
+    assert [Path(p).name for p in done["result_paths"]] == ["chair.png", "chair_e1.png", "chair_e2.png", "chair_e3.png"]
+    assert c.get(f"/api/jobs/{job['id']}").json()["result_steps"] == [0, 1, 2, 3]
+
+
+def test_optional_token(client, monkeypatch):
+    c, _ = client
+    from gemini_bridge import server
+    monkeypatch.setattr(server, "BRIDGE_TOKEN", "s3cret")
+    assert c.get("/api/health").status_code == 200
+    assert c.get("/api/status").status_code == 401
+    assert c.get("/api/status", headers={"X-Bridge-Token": "s3cret"}).status_code == 200
+    assert c.get("/api/status", params={"token": "wrong"}).status_code == 401

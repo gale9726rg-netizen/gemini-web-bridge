@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from typing import Any, Dict, List, Optional
 
 from pathlib import Path
@@ -48,8 +50,14 @@ def _client() -> GeminiBridgeClient:
 
 
 def _brief(job: Dict[str, Any]) -> Dict[str, Any]:
-    keys = ("id", "provider", "status", "output_name", "tag", "attempts", "max_attempts", "error_code", "error", "result_paths", "result_steps", "edits")
+    keys = ("id", "provider", "status", "output_name", "tag", "attempts", "max_attempts", "error_code", "error", "result_paths", "result_steps", "completed_step", "edits", "deduplicated")
     return {k: job.get(k) for k in keys if k in job}
+
+
+def _dedupe_key(prompt: str, refs: Optional[List[str]], opts: Dict[str, Any]) -> str:
+    """同样的请求（提示词、参考图、站点、修改指令、输出位置）算同一个任务：AI 超时后重试不会重复入队、重复耗额度。"""
+    raw = json.dumps({"p": prompt.strip(), "r": sorted(refs or []), **{k: opts.get(k) for k in ("provider", "edits", "output_dir", "output_name")}}, ensure_ascii=False, sort_keys=True)
+    return "mcp:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
 def _options(provider: str, edits: Optional[List[str]], output_dir: str, output_name: str,
@@ -101,24 +109,36 @@ async def generate_image(
     output_name: str = "",
     temporary_chat: Optional[bool] = None,
     tag: str = "mcp",
-    wait_minutes: float = 15,
+    wait_minutes: float = 4,
+    allow_duplicate: bool = False,
+    overwrite: bool = False,
 ) -> Dict[str, Any]:
     """提交一个生图任务并等待完成，返回保存的图片路径。
 
     prompt: 提示词。reference_images: 本机参考图绝对路径（可选，多张）。
     provider: "gemini"（默认）或 "chatgpt"。edits: 多轮修图指令（可选，按顺序执行）。
     output_dir / output_name: 保存目录与文件名（不含扩展名）。temporary_chat: 不填按站点默认（Gemini 临时、ChatGPT 普通）。
-    wait_minutes: 最长等待分钟数（多轮修图每轮约 1–3 分钟，请相应调大）；超时时任务仍在队列里继续，可用 get_job 查询。
+    wait_minutes: 最长等待分钟数（默认 4，避免超过客户端工具超时）；到时没完成就返回任务 id 和 status，任务继续执行，用 wait_job / get_job 接着等，**不要重新提交**。
+    allow_duplicate: 默认 false——相同请求 30 分钟内重复调用会返回同一个任务（deduplicated=true），不会重复生图。
+    overwrite: 默认 false——同名文件已存在时自动另存为 _v2、_v3。
     返回 result_paths 与 result_steps（0=首轮，k=第 k 条修改）。完整规则见 get_usage_guide。
     """
     def run() -> Dict[str, Any]:
         with _client() as bridge:
-            job = bridge.submit(prompt, reference_images or [], **_options(provider, edits, output_dir, output_name, temporary_chat, tag, 240, 2))
+            opts = _options(provider, edits, output_dir, output_name, temporary_chat, tag, 240, 2)
+            opts["overwrite"] = overwrite
+            if not allow_duplicate:
+                opts["dedupe_key"] = _dedupe_key(prompt, reference_images, opts)
+            job = bridge.submit(prompt, reference_images or [], **opts)
+            if job.get("deduplicated"):
+                note_dup = "相同请求已有任务，直接沿用（未重复生图）"
+            else:
+                note_dup = ""
             try:
                 done = bridge.wait([job["id"]], timeout=wait_minutes * 60)[0]
             except BridgeError:
-                return {**_brief(bridge.get(job["id"])), "note": f"{wait_minutes} 分钟内未完成，任务仍在执行，稍后用 get_job 查询"}
-            return _brief(done)
+                return {**_brief(bridge.get(job["id"])), "note": f"{wait_minutes} 分钟内未完成，任务仍在执行：用 wait_job(['{job['id']}']) 继续等，不要重新提交" + (f"；{note_dup}" if note_dup else "")}
+            return {**_brief(done), **({"note": note_dup} if note_dup else {})}
     try:
         return await asyncio.to_thread(run)
     except BridgeError as exc:
@@ -136,12 +156,17 @@ async def submit_image_job(
     temporary_chat: Optional[bool] = None,
     tag: str = "mcp",
     priority: int = 0,
+    allow_duplicate: bool = False,
+    overwrite: bool = False,
 ) -> Dict[str, Any]:
-    """只入队不等待，立即返回任务 id（批量生图时用；之后用 wait_job / get_job 取结果）。参数同 generate_image。"""
+    """只入队不等待，立即返回任务 id（批量生图时用；之后用 wait_job / get_job 取结果）。参数同 generate_image；相同请求默认去重。"""
     def run() -> Dict[str, Any]:
         with _client() as bridge:
             opts = _options(provider, edits, output_dir, output_name, temporary_chat, tag, 240, 2)
             opts["priority"] = priority
+            opts["overwrite"] = overwrite
+            if not allow_duplicate:
+                opts["dedupe_key"] = _dedupe_key(prompt, reference_images, opts)
             return _brief(bridge.submit(prompt, reference_images or [], **opts))
     try:
         return await asyncio.to_thread(run)
@@ -150,7 +175,7 @@ async def submit_image_job(
 
 
 @server.tool()
-async def wait_job(job_ids: List[str], wait_minutes: float = 15) -> Dict[str, Any]:
+async def wait_job(job_ids: List[str], wait_minutes: float = 4) -> Dict[str, Any]:
     """等待一个或多个任务结束（done / failed / cancelled），返回每个任务的状态和图片路径。"""
     def run() -> Dict[str, Any]:
         with _client() as bridge:

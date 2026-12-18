@@ -94,12 +94,16 @@ python -m gemini_bridge prune [--days 30]                 # 清理旧历史任�
 | output_dir / output_name | 工作区 outputs / 任务 id | 结果位置；扩展名按图片实际格式；多图时追加 `_2`、`_3` |
 | temporary_chat | 按站点 | 不填时 Gemini 每个任务开新的临时对话，ChatGPT 每个任务开新的普通对话；填 true/false 强制（CLI `--temp` / `--no-temp`） |
 | edits | [] | 多轮修图：首轮出图后，在同一对话里按顺序发送这些修改指令，每轮的图都保存为 `名字_e1`、`名字_e2`…（一轮多张时再加 `_2`）；任务结果里 `result_steps` 标明每张图属于第几轮。CLI：`gen "提示词" -e "改成蓝色" -e "加一盏台灯"` |
+| overwrite | false | 同名输出默认另存为 `_v2`、`_v3`；true 时覆盖 |
+| dedupe_key | 空 | 去重键：30 分钟内同键且未失败/取消的任务直接返回原任务（`deduplicated: true`），窗口可用 `GEMINI_BRIDGE_DEDUPE_WINDOW`（秒）调整 |
 | max_attempts | 2 | 失败自动重试次数 |
 | timeout_sec | 240 | 单次等待生图上限 |
 | priority | 0 | 越大越先做 |
 | tag / metadata | | 业务分组与自定义信息，原样返回；`list --tag banner` 可按前缀筛选 |
 
 ## 4. 稳定性设计
+
+> **访问口令（可选）**：`setx GEMINI_BRIDGE_TOKEN "自己定一串"` 后重启 `serve`，除 `/api/health` 外的接口都要带口令。插件面板的「口令」框填同样的值；Python 客户端、CLI 和 MCP 自动读同名环境变量（MCP 配置的 `env` 里也加上）。不设则保持原样（只允许本机访问）。
 
 - **队列落盘**：每个任务一个 JSON（`bridge_workspace/jobs/`），服务重启不丢；执行中的任务会回到队列。
 - **掉线回收**：插件领了任务却没回报（页面刷新、浏览器关了），超时后自动重新排队。
@@ -168,6 +172,7 @@ node tests/download_capture.test.js     # 也可单独校验官方下载按钮�
 
 ## 更新记录
 
+- **2.0.0**（审查修复）：① 参考图按文件内容校验，只接受 png/jpg/webp/gif，防止把密钥等任意文件传到网页；② 多轮修图每轮出图即保存（`/api/runner/partial`），中途失败不丢图，重试用上一轮结果作参考图从下一轮接着做（`completed_step`）；③ 同名输出默认不覆盖，自动另存 `_v2`、`_v3`（`overwrite` / CLI `--overwrite` 可覆盖）；④ 去重键 `dedupe_key`（30 分钟窗口，MCP 自动生成，`allow_duplicate` 可关），MCP 默认只等 4 分钟、超时返回任务 id 让 AI 用 `wait_job` 接着等；⑤ 可选访问口令 `GEMINI_BRIDGE_TOKEN`（请求头 `X-Bridge-Token`，插件面板新增「口令」框，客户端/MCP 读同名环境变量）。
 - **1.3.1**：给 AI 调用方的使用说明 `gemini_bridge/ai_guide.md`，通过 MCP `instructions` + `get_usage_guide` 工具 + `bridge://guide` 资源、HTTP `GET /api/guide`、CLI `guide` 提供，附当前状态。
 - **1.3.0**：多轮修图（任务字段 `edits` / CLI `-e`，每轮结果 `名字_e1…`，`result_steps`）；远程选择器自动更新（GitHub `selectors/<站点>.json`，启动时及每 6 小时拉取，`selectors --update`，支持只读 token，本机覆盖优先）；连续 2 次页面元素类失败自动诊断并给出改版预警；MCP 接口 `python -m gemini_bridge mcp`（8 个工具，兼容 mcp 1.x / 2.x）。多轮任务的掉线回收时间按轮数放宽。
 - **1.2.1**：ChatGPT 默认改用普通对话（Gemini 仍默认临时对话），任务可用 `temporary_chat` 或 CLI `--temp/--no-temp` 覆盖；页面停在 ChatGPT 临时聊天地址时，普通任务会先跳回普通首页。

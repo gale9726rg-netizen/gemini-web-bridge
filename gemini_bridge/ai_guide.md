@@ -8,12 +8,13 @@
 - `drift_alert` 非空：网页可能改版，见第 5 节。
 
 ## 2. 生图
-- 一张图：`generate_image(prompt, ...)`，会等结果（通常 30 秒到 3 分钟），返回 `result_paths`。
-- 多张/批量：逐个 `submit_image_job` 拿 id，再 `wait_job([ids])`；不要并发调用 `generate_image` 等很久。
+- 一张图：`generate_image(prompt, ...)`，默认最多等 4 分钟。到时没完成会返回任务 `id` 和当前 `status`，任务仍在执行：**用 `wait_job([id])` 接着等，不要重新提交**。
+- 多张/批量：逐个 `submit_image_job` 拿 id，再 `wait_job([ids])`。
+- 防重复：相同请求（提示词、参考图、站点、修改指令、输出位置都相同）30 分钟内再次提交，会直接返回原任务（`deduplicated=true`），不会重复生图、重复耗额度。确实想用同一提示词再生一版时传 `allow_duplicate=true`。HTTP 调用方可自己传 `dedupe_key`。
 - 参数：
-  - `reference_images`：本机图片**绝对路径**列表（可空，可多张，单张 ≤15MB）。
+  - `reference_images`：本机图片**绝对路径**列表（可空，可多张，单张 ≤15MB）。只接受真实的 png/jpg/webp/gif（按文件内容判断），其他文件会被拒绝（400）。
   - `provider`：`"gemini"`（默认）或 `"chatgpt"`。
-  - `output_dir` / `output_name`：保存位置和文件名（不含扩展名；扩展名按实际格式，可能是 png / jpg / webp）。
+  - `output_dir` / `output_name`：保存位置和文件名（不含扩展名；扩展名按实际格式，可能是 png / jpg / webp）。同名文件已存在时**不会覆盖**，自动另存为 `名字_v2`、`名字_v3`…；确实要覆盖时传 `overwrite=true`。以返回的 `result_paths` 为准，不要自己拼路径。
   - `temporary_chat`：不填按站点默认——Gemini 每个任务开独立临时对话，ChatGPT 开普通新对话。
 - 结果原样保存，不裁切不转码；需要裁切、改尺寸、转格式请在拿到 `result_paths` 后自己处理。
 - Gemini 一次可能出多张（免费最多 4 张，Pro/Ultra 10 张），会全部保存为 `名字`、`名字_2`、`名字_3`…；想要几张就在提示词里写明。
@@ -24,8 +25,9 @@
 - 在同一任务里传 `edits=["把椅子改成蓝色", "在左边加一盏台灯"]`：首图出来后，插件在**同一对话**里按顺序发送这些修改指令。
 - 每轮结果都保存：首轮 `名字`，第 k 轮 `名字_ek`（一轮多张再加 `_2`）。返回的 `result_steps` 与 `result_paths` 一一对应，0 为首轮，k 为第 k 条修改。通常最后一轮就是最终图。
 - 修改指令要具体，并说明哪些不变（如「只改椅子颜色，其余构图、光线保持不变」）。
-- 单轮等待上限 `timeout_sec`（默认 240 秒），多轮任务总时长按轮数放宽；`generate_image` 的 `wait_minutes` 要相应调大（每轮约 1–3 分钟）。
-- 多轮只能在同一个任务里完成；对已完成的任务追加修改，请把上次的结果图作为 `reference_images` 新建任务。
+- 每轮出图后**立刻保存**。中途某轮失败时，已出的图不会丢；自动重试会用上一轮结果作参考图、开新对话**从下一轮接着改**，不会从头重生。任务最终失败时，`result_paths` 里仍有已完成轮次的图，`completed_step` 是最后完成的轮次。
+- 单轮等待上限 `timeout_sec`（默认 240 秒）。多轮任务总时长长，建议 `submit_image_job` + 多次 `wait_job`。
+- 对已完成的任务追加修改：把它最后一轮的结果图作为 `reference_images` 新建任务。
 
 ## 4. 失败与重试
 - 任务状态：`queued` → `running` → `done` / `failed` / `cancelled`。失败看 `error_code` 和 `error`。
@@ -44,5 +46,6 @@
 
 ## 6. 其他工具
 - `get_job(id)`：查询单个任务。`list_jobs(status, tag, provider, limit)`：列出任务。
-- `retry_job(id)`：把失败或取消的任务放回队列。`cancel_job(id)`：取消任务。
+- `retry_job(id)`：把失败或取消的任务放回队列（多轮任务做到一半的，从下一轮接着做；其他任务从头重做，旧文件保留不覆盖）。`cancel_job(id)`：取消任务。
+- 本地服务设置了访问口令时，MCP/客户端需要环境变量 `GEMINI_BRIDGE_TOKEN`；报 401 就提醒用户配置。
 - `tag` 可用来给一批任务分组（如 `banner/2026-12`），之后按 tag 查询。

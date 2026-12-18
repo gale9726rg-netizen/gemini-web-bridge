@@ -38,6 +38,8 @@ def _post(args) -> dict:
         opts["temporary_chat"] = False
     elif getattr(args, "temp", False):
         opts["temporary_chat"] = True
+    if getattr(args, "overwrite", False):
+        opts["overwrite"] = True
     if getattr(args, "edit", None):
         opts["edits"] = args.edit
     opts["max_attempts"] = args.attempts
@@ -105,6 +107,7 @@ def main(argv=None) -> int:
         sp.add_argument("--timeout", type=int, default=240, help="单次生图等待秒数")
         sp.add_argument("--no-temp", action="store_true", help="强制普通对话（Gemini 默认临时对话）")
         sp.add_argument("--temp", action="store_true", help="强制临时对话（ChatGPT 默认普通对话）")
+        sp.add_argument("--overwrite", action="store_true", help="同名输出直接覆盖（默认另存为 _v2、_v3）")
         sp.add_argument("-e", "--edit", action="append", default=[], help="多轮修图：首图出来后在同一对话里发送的修改指令（可多次，按顺序执行）")
 
     add_job_args(sub.add_parser("gen", help="提交并等待结果"))

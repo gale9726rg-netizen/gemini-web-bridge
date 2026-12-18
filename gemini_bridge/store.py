@@ -46,6 +46,9 @@ class Job:
     error_code: str = ""
     result_paths: List[str] = field(default_factory=list)
     result_steps: List[int] = field(default_factory=list)       # 与 result_paths 一一对应：0=首轮，k=第 k 条修改指令
+    completed_step: int = -1                                    # 多轮修图已保存到第几轮（-1=还没有）；重试时从下一轮接着做
+    overwrite: bool = False                                     # 同名输出是否覆盖（默认不覆盖，自动加 _v2、_v3）
+    dedupe_key: str = ""                                        # 去重键：相同键的任务在窗口期内不重复入队
     created_at: float = field(default_factory=time.time)
     started_at: float = 0.0
     finished_at: float = 0.0

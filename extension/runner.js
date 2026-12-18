@@ -16,7 +16,7 @@
   };
   const DEFAULT_SEL = Object.fromEntries(Object.entries(S).map(([k, v]) => [k, encodeSel(v)]));
   let selectorsRev = null;
-  const DEFAULTS = { bridgeUrl: "http://127.0.0.1:8765", autoStart: false, strictTemporary: false };
+  const DEFAULTS = { bridgeUrl: "http://127.0.0.1:8765", bridgeToken: "", autoStart: false, strictTemporary: false };
   const RUN_FLAG = "gwb_running";           // sessionStorage：页面刷新后自动续跑
   const WORKER_KEY = "gwb_worker_id";       // sessionStorage：按标签页隔离的窗口标识（多账号并发隔离）
   const WORKER_ID = (() => {
@@ -62,9 +62,11 @@
   }
 
   async function api(path, body) {
-    const options = body === undefined ? { method: "GET" } : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    const headers = cfg.bridgeToken ? { "X-Bridge-Token": cfg.bridgeToken } : {};
+    const options = body === undefined ? { method: "GET", headers } : { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body) };
     const res = await bg({ action: "BRIDGE_FETCH", url: cfg.bridgeUrl.replace(/\/$/, "") + path, options });
     if (!res || !res.success) throw new Error(`本地服务不可达：${res && res.error}`);
+    if (res.status === 401) throw new Error("本地服务要求访问口令：在面板「口令」框填入与 GEMINI_BRIDGE_TOKEN 相同的值");
     if (!res.ok) throw new Error(`本地服务 HTTP ${res.status}：${JSON.stringify(res.data).slice(0, 200)}`);
     return res.data;
   }
@@ -99,6 +101,7 @@
       </div>
       <div class="gwb-row gwb-cfg">
         <input class="gwb-url" spellcheck="false"/>
+        <input class="gwb-token" type="password" placeholder="口令（可选）" title="本地服务设置了 GEMINI_BRIDGE_TOKEN 时填同样的值" spellcheck="false" style="width:72px;flex:0 0 72px;background:#0b0c0e;color:#ddd;border:1px solid #444;border-radius:6px;padding:4px 6px;font-size:11px"/>
         <label title="打开页面时自动开始"><input type="checkbox" class="gwb-auto"/>自动</label>
       </div>
     </div>`;
@@ -834,15 +837,25 @@
           images.push({ ...(await grab(img, signal)), step });
         }
       };
-      await grabAll(imgs, 0);
-      // 多轮修图：在同一对话里依次发送修改指令，每轮的图都保存（名字_e1、名字_e2…）
+      // step_offset>0：多轮修图之前做到一半，这次用上一轮结果当参考图、从下一轮接着做
+      const offset = job.step_offset || 0;
       const edits = Array.isArray(job.edits) ? job.edits : [];
+      const total = offset + edits.length;
+      if (offset) log(`接着上次的多轮修图：从第 ${offset} 轮继续（共 ${total} 轮）`);
+      // 多轮任务每轮出图后立刻保存，后面失败也不丢已出的图，重试从下一轮接着做
+      const savePartial = async () => {
+        if (!images.length) return;
+        const res = await api("/api/runner/partial", { job_id: job.job_id, images: images.splice(0), worker_id: WORKER_ID });
+        if (res.saved_paths) log(`已先保存第 ${res.completed_step} 轮：${res.saved_paths.join(", ")}${res.saved_sizes ? `（${res.saved_sizes.join("；")}）` : ""}`);
+      };
+      await grabAll(imgs, offset);
       for (const [i, editText] of edits.entries()) {
-        const step = i + 1;
+        await savePartial();
+        const step = offset + i + 1;
         checkAborted(signal);
         if (P.closeOverlays) await P.closeOverlays(ctx, signal);
-        currentStep = `修改 ${step}/${edits.length}`; setStatus(`多轮修图 ${step}/${edits.length}`);
-        log(`多轮修图 ${step}/${edits.length}：${editText.slice(0, 60)}${editText.length > 60 ? "…" : ""}`);
+        currentStep = `修改 ${step}/${total}`; setStatus(`多轮修图 ${step}/${total}`);
+        log(`多轮修图 ${step}/${total}：${editText.slice(0, 60)}${editText.length > 60 ? "…" : ""}`);
         const base = responses().length;
         await sendPrompt({ ...job, prompt: editText, prompt_single_line: norm(editText) }, signal);
         currentStep = `等待修改 ${step} 出图`;
@@ -971,6 +984,8 @@
     cfg = { ...DEFAULTS, ...stored };
     $(".gwb-url").value = cfg.bridgeUrl;
     $(".gwb-auto").checked = cfg.autoStart;
+    $(".gwb-token").value = cfg.bridgeToken || "";
+    $(".gwb-token").onchange = (e) => { cfg.bridgeToken = e.target.value.trim(); chrome.storage.local.set({ bridgeToken: cfg.bridgeToken }); log(cfg.bridgeToken ? "已设置访问口令" : "已清除访问口令"); };
     $(".gwb-url").onchange = (e) => { cfg.bridgeUrl = e.target.value.trim(); chrome.storage.local.set({ bridgeUrl: cfg.bridgeUrl }); log(`服务地址：${cfg.bridgeUrl}`); };
     $(".gwb-auto").onchange = (e) => { cfg.autoStart = e.target.checked; chrome.storage.local.set({ autoStart: cfg.autoStart }); };
     loadSelectors();
