@@ -11,6 +11,7 @@ window.GWB_SELECTORS = {
     "textarea"
   ],
   sendButton: [
+    "button[data-test-id*='send-button']",
     "button[data-test-id='send-button']",
     "button.send-button",
     "button[aria-label*='Send']",
@@ -20,6 +21,9 @@ window.GWB_SELECTORS = {
   ],
   sendButtonText: /send|发送|submit|提交/i,
   stopButton: [
+    "button[data-test-id='stop-button']",
+    "button[aria-label*='Stop response']",
+    "button[aria-label*='停止回答']",
     "button[aria-label*='Stop']",
     "button[aria-label*='停止']",
     "button.stop"
@@ -84,15 +88,29 @@ window.GWB_SELECTORS = {
     ".loading"
   ],
   response: ["model-response", "[data-test-id='model-response']"],
+  // 2026-12-08 改版（Nano Banana 3）后一次可出 4 张（Pro/Ultra 10 张）并排；容器名未知，多给候选，最后兜底任意大图
   generatedImage: [
+    "[data-test-id*='generated-image'] img",
     "generated-image img",
+    "image-grid img",
+    "[data-test-id*='image-grid'] img",
+    "[data-test-id*='image-card'] img",
     "single-image img",
     ".generated-image img",
     "img.image",
+    "img[src^='blob:']",
+    "img[src*='googleusercontent']",
     "img"
   ],
   // 生成图片的外层容器（悬停后才出现下载按钮）
-  imageContainer: ["generated-image", "single-image", ".generated-image", ".image-container"],
+  imageContainer: ["[data-test-id*='generated-image']", "generated-image", "single-image", "[data-test-id*='image-card']", "image-card", ".generated-image", ".image-container", "figure"],
+  // 图片仍在生成/加载的占位（多图时逐张出现）
+  imageLoading: ["[data-test-id*='image-loading']", "[data-test-id*='placeholder']", "image-placeholder", ".image-placeholder", ".loading-image", "mat-progress-spinner", "mat-spinner"],
+  // 单张图上的「更多」菜单（新版下载可能收在这里）
+  imageMoreButton: ["button[aria-label*='More options']", "button[aria-label*='更多选项']", "button[aria-label*='更多操作']", "button[aria-label='更多']", "button[aria-label='More']"],
+  // 误开的全屏编辑器 / 灯箱，开新任务和取图前关掉
+  overlay: ["image-editor", "[data-test-id*='image-editor']", "[data-test-id*='immersive']", "[data-test-id*='lightbox']", ".cdk-overlay-pane [role='dialog']", "[role='dialog'][aria-modal='true']"],
+  overlayCloseButton: ["button[aria-label*='Close']", "button[aria-label*='关闭']", "button[aria-label*='Back']", "button[aria-label*='返回']"],
   // Gemini 自带的「下载完整尺寸图片」按钮，=s0 取原图失败时的兜底
   downloadButton: [
     "[data-test-id='download-generated-image-button'] button",
@@ -105,6 +123,8 @@ window.GWB_SELECTORS = {
     "button[aria-label*='下载']"
   ],
   downloadText: /download full size|download image|下载完整尺寸|下载图片|^download$|^下载$/i,
+  // 「更多」菜单里的下载项
+  downloadMenuText: /download|下载/i,
   // 额度用完 / 被限制
   quotaText: /(limit resets|reached your (daily )?limit|can create more images as soon as|image generation limit|已达到.{0,8}限额|额度.{0,6}(用完|重置)|达到.{0,6}上限|生成图片的次数.{0,10}(上限|限制))/i,
   // 模型拒绝 / 无法生成

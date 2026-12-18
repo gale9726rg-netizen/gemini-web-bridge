@@ -6,8 +6,9 @@ window.GWB_PROVIDER = {
   postJobDelayMs: 2000,
   chatScopeSelector: "model-response, user-query, #gwb-hud",
   userMessageSelector: "user-query",
-  requireIdleBeforeImage: false,
-  imageStableMs: 2500,
+  // Nano Banana 3（2026-12）一次出多张、逐张渲染：必须等生成结束、占位消失，且图片集合 3 秒不变
+  requireIdleBeforeImage: true,
+  imageStableMs: 3000,
 
   homeUrl() {
     const m = location.pathname.match(/^(\/u\/\d+)\//);
@@ -47,7 +48,20 @@ window.GWB_PROVIDER = {
     await ctx.sleep(60000, signal);
   },
 
+  async closeOverlays(ctx, signal) {
+    for (let i = 0; i < 3; i++) {
+      const ov = ctx.q(ctx.S.overlay || [], document, (el) => !el.closest("#gwb-hud"));
+      if (!ov) return;
+      ctx.log(`关闭遮挡的编辑器/灯箱：${ctx.describe(ov)}`);
+      const close = ctx.q(ctx.S.overlayCloseButton || [], ov);
+      if (close) ctx.realClick(close);
+      else document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
+      await ctx.sleep(800, signal);
+    }
+  },
+
   async openFreshChat(job, tries, signal, ctx) {
+    await this.closeOverlays(ctx, signal);
     if (!this.isBlankChat(ctx)) {
       const rawBtn = ctx.q(ctx.S.newChat, document, ctx.outsideChat) || ctx.byText(ctx.S.newChatText, document, ctx.outsideChat);
       const btn = (rawBtn && rawBtn.matches("a, button, [role='button']"))
@@ -125,7 +139,13 @@ window.GWB_PROVIDER = {
     return !!ctx.q(ctx.S.stopButton);
   },
 
-  isImageBusy() {
+  // 回复里还有图片占位/加载圈。生成已结束但占位残留超过 25 秒则不再等（防止某个常驻元素误判卡死）
+  isImageBusy(last, ctx) {
+    const busy = !!last && ctx.qAll(ctx.S.imageLoading || [], last).some(ctx.visible);
+    if (!busy || this.isGenerating(ctx)) { this._busySince = 0; return busy; }
+    this._busySince = this._busySince || Date.now();
+    if (Date.now() - this._busySince < 25000) return true;
+    if (!this._busyWarned) { this._busyWarned = true; ctx.log("⚠ 图片占位 25 秒未消失，按已完成处理（若误判，请发诊断报告）"); }
     return false;
   },
 
@@ -139,15 +159,13 @@ window.GWB_PROVIDER = {
   },
 
   grabAttempts(img, src, ctx) {
-    const attempts = [];
+    // 一律先走这张图自己的「下载完整尺寸」：Nano Banana 3 的透明背景只有下载文件才是带透明通道的 PNG，预览会垫底色
+    const attempts = [["官方下载按钮", (signal) => ctx.grabViaDownloadButton(img, signal)]];
     if (src.startsWith("blob:")) {
-      // 页面上的 blob 是预览图（如 1126×928），完整尺寸要走官方下载按钮
-      attempts.push(["官方下载按钮", (signal) => ctx.grabViaDownloadButton(img, signal)]);
       attempts.push(["页面 blob（预览尺寸）", async () => ({ dataUrl: await ctx.blobToDataUrl(src) })]);
     } else {
       const big = this.upgradeUrl(src);
       if (big !== src) attempts.push(["原尺寸 =s0", () => ctx.fetchViaBg(big)]);
-      attempts.push(["官方下载按钮", (signal) => ctx.grabViaDownloadButton(img, signal)]);
       attempts.push(["页面显示图", () => ctx.fetchViaBg(src)]);
     }
     return attempts;
@@ -163,5 +181,27 @@ window.GWB_PROVIDER = {
     add("tempChat", "临时对话按钮", tc.ok ? tc : tcText ? { ok: true, element: ctx.describe(tcText), note: "文字匹配" }
       : { ok: false, note: inChat ? "当前在对话页，该按钮只在空白新对话页出现；点「新对话」后再诊断一次" : "空白新对话页上也没找到" }, !inChat);
     add("tempActive", "当前是否临时对话", { ok: this.tempActive(ctx), note: this.tempActive(ctx) ? "是" : "否（仅提示）" }, false);
+    const ov = ctx.q(ctx.S.overlay || [], document, (el) => !el.closest("#gwb-hud"));
+    add("overlay", "编辑器/灯箱遮挡", { ok: !ov, note: ov ? `有：${ctx.describe(ov)}` : "无" }, false);
+    if (/\/images(\/|$)/.test(location.pathname)) ctx.log("· 当前在「图片」画廊页（/images）；插件按 /app 对话页流程跑，请在 /app 对话页诊断");
+  },
+
+  // 诊断：最近一条回复里每张图的容器和它自己的下载按钮（多图并排时用来校对选择器）
+  async diagnoseImages(r, add, last, ctx) {
+    const imgs = [...last.querySelectorAll("img")].filter((i) => i.naturalWidth >= 256);
+    r.hints.response_images = [];
+    for (const im of imgs.slice(0, 10)) {
+      const b = ctx.ownBox(im);
+      ctx.hover(b); ctx.hover(im); await ctx.sleep(400);
+      r.hints.response_images.push({
+        img: ctx.describe(im), src: (im.currentSrc || im.src).slice(0, 80), box: ctx.describe(b),
+        download: ctx.describe(ctx.q(ctx.S.downloadButton, b) || ctx.byText(ctx.S.downloadText, b)),
+        more: ctx.describe(ctx.q(ctx.S.imageMoreButton || [], b)),
+        box_buttons: [...b.querySelectorAll("button, [role='button']")].filter(ctx.visible).slice(0, 12).map(ctx.describe)
+      });
+    }
+    const n = r.hints.response_images;
+    if (n.length) add("perImageDownload", "每张图自己的下载按钮", { ok: n.every((x) => x.download || x.more),
+      note: `${n.filter((x) => x.download).length}/${n.length} 张找到下载按钮，${n.filter((x) => !x.download && x.more).length} 张只有「更多」菜单` }, false);
   }
 };

@@ -570,26 +570,49 @@
     throw new Error((res && res.error) || "空响应");
   }
 
+  const bigImages = (root) => [...root.querySelectorAll("img")].filter((i) => i.naturalWidth >= 256);
+  // 只包含这一张大图的最外层容器：一次出多张并排时，下载按钮必须在这张图自己的容器里找，不能点到隔壁图的
+  function ownBox(img) {
+    const resp = img.closest("article") || img.closest(S.response.join(",")) || document.body;
+    const named = S.imageContainer.map((sel) => img.closest(sel)).find((el) => el && resp.contains(el) && bigImages(el).length === 1);
+    let box = img.parentElement;
+    for (let el = img.parentElement, i = 0; el && el !== resp && i < 10; el = el.parentElement, i++) {
+      if (bigImages(el).length > 1) break;
+      box = el;
+    }
+    return named && named.contains(box) ? named : box;
+  }
+  function hover(el) {
+    for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "mousemove"]) el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+  }
+
   async function grabViaDownloadButton(img, signal) {
-    const box = S.imageContainer.map((sel) => img.closest(sel)).find(Boolean) || img.parentElement;
-    const triggerHover = () => {
-      for (const type of ["pointerover", "pointerenter", "mouseover", "mouseenter", "mousemove"]) {
-        box.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
-        img.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
-      }
-    };
+    const box = ownBox(img);
+    const triggerHover = () => { hover(box); hover(img); };
     img.scrollIntoView({ block: "center" });
     await sleep(250, signal);
     triggerHover();
     await sleep(600, signal);
-    const scope = img.closest("article") || img.closest(S.response.join(",")) || box;
-    let btn = await waitFor(
-      () => q(S.downloadButton, box, enabled) || q(S.downloadButton, scope, enabled) || byText(S.downloadText, scope, enabled),
-      8000,
-      300,
-      signal
-    );
-    if (!btn) throw new Error("没找到可用的下载按钮");
+    const resp = img.closest("article") || img.closest(S.response.join(","));
+    // 回复里只有一张大图时才允许在整条回复里找按钮（旧版行为）；多张时只认这张图自己的容器
+    const scope = resp && bigImages(resp).length <= 1 ? resp : box;
+    const findBtn = () => q(S.downloadButton, box, enabled) || byText(S.downloadText, box, enabled) || q(S.downloadButton, scope, enabled) || byText(S.downloadText, scope, enabled);
+    let btn = await waitFor(findBtn, 8000, 300, signal);
+    let viaMenu = false;
+    if (!btn && S.imageMoreButton) {
+      // 新版下载可能收在图片的「更多」菜单里
+      const more = q(S.imageMoreButton, box, enabled) || q(S.imageMoreButton, scope, enabled);
+      if (more) {
+        realClick(more);
+        await sleep(500, signal);
+        btn = await waitFor(() => [...document.querySelectorAll("[role='menuitem'], .mat-mdc-menu-item, [role='menu'] button")]
+          .find((el) => visible(el) && !el.closest("#gwb-hud") && (S.downloadMenuText || S.downloadText).test(`${el.getAttribute("aria-label") || ""} ${el.textContent || ""}`)), 2500, 200, signal);
+        viaMenu = !!btn;
+        if (!btn) document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
+      }
+    }
+    if (!btn) throw new Error("没找到这张图的下载按钮");
+    if (viaMenu) log("下载项在图片的「更多」菜单里");
     // 先排队申请下载捕获槽，再点下载按钮：同 Profile 多窗口并发时不会互相顶掉或串图
     const slot = await bg({ action: "ACQUIRE_DOWNLOAD_SLOT", referrer: P.referrer });
     if (!slot || !slot.success || !slot.token) {
@@ -600,7 +623,7 @@
       checkAborted(signal);
       triggerHover();
       await sleep(150, signal);
-      btn = q(S.downloadButton, box, enabled) || q(S.downloadButton, scope, enabled) || byText(S.downloadText, scope, enabled) || btn;
+      if (!viaMenu) btn = findBtn() || btn;
       realClick(btn);
       waiting = true;
       const res = await bg({ action: "WAIT_DOWNLOAD_RESULT", token: slot.token, timeoutMs: 40000 });
@@ -705,7 +728,7 @@
     norm, visible, enabled, outsideChat, q, qAll, byText, waitFor, realClick,
     editor, inputArea, responses, candidateImages,
     log, sleep, flushLogs, setPending, checkAborted, describe, probe,
-    blobToDataUrl, fetchViaBg, grabViaDownloadButton
+    blobToDataUrl, fetchViaBg, grabViaDownloadButton, ownBox, hover
   };
 
   async function diagnose() {
@@ -735,12 +758,13 @@
       add("generatedImage", "最近回复里的生成图", imgs.length ? { ok: true, element: describe(imgs[0]), note: `${imgs.length} 张` } : { ok: false, note: "最近一条回复没有大图" }, false);
       if (imgs.length) {
         const img = imgs[0];
-        const box = S.imageContainer.map((sel) => img.closest(sel)).find(Boolean) || img.parentElement;
+        const box = ownBox(img);
         box.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); await sleep(600);
         const dl = probe(S.downloadButton, last);
         add("downloadButton", "下载按钮", dl.ok ? dl : { ok: false, note: "悬停后未找到" }, false);
         r.hints.image_src = (img.currentSrc || img.src).slice(0, 160);
         r.hints.image_src_upgraded = P.upgradeUrl(img.currentSrc || img.src).slice(0, 160);
+        if (P.diagnoseImages) { try { await P.diagnoseImages(r, add, last, ctx); } catch (e) { log(`逐图诊断出错：${e.message}`); } }
       }
     }
     const area = editor() ? inputArea() : document.body;
@@ -797,8 +821,10 @@
       imgs.forEach((img) => seenImages.add(img.currentSrc || img.src));
       currentStep = "回传图片"; setStatus("回传图片");
       const images = [];
+      if (imgs.length > 1) log(`本次共 ${imgs.length} 张图，逐张取回`);
       for (const img of imgs) {
         checkAborted(signal);
+        if (P.closeOverlays) await P.closeOverlays(ctx, signal);
         images.push(await grab(img, signal));
       }
       checkAborted(signal);

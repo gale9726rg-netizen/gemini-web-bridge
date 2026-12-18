@@ -137,6 +137,7 @@ node tests/download_capture.test.js     # 也可单独校验官方下载按钮�
 
 ## 更新记录
 
+- **1.2.0**：适配 2026-12-08 上线的 Nano Banana 3 新版 Gemini 生图界面（仅 Gemini，ChatGPT 不受影响）。一次多张图（免费最多 4 张、Pro/Ultra 10 张）逐张取回，按 `名字.png / 名字_2.png …` 保存；等图改为「生成结束 + 图片占位消失 + 图片集合 3 秒不变」（占位残留超 25 秒按完成处理）。Gemini 取图一律先点这张图自己的「下载完整尺寸」（多图并排时只在该图容器内找，找不到再试图片「更多」菜单里的下载），保证透明背景拿到带透明通道的 PNG，之后才退回 `=s0` / 页面图。开任务和取图前自动关闭误开的全屏编辑器/灯箱。保存日志标注「含透明通道」。诊断新增逐图下载按钮检测（`hints.response_images`、`perImageDownload`）和遮挡检测（`overlay`）。新增可热覆盖的选择器键：`imageLoading`、`imageMoreButton`、`overlay`、`overlayCloseButton`、`downloadMenuText`。
 - **1.1.0**：支持多账号多窗口并发执行不重复派发：服务端与扩展引入标签页级 `worker_id`，按窗口隔离 `quota` 限额暂停与 `challenge` 验证暂停（单账号触限不影响其他账号继续消化队列），`status` 新增在线并发窗口统计、HUD 标题栏新增 `N并发` 徽章、`pause/resume` 支持 `-w <worker_id>`；`background.js` 升级为 FIFO 下载捕获槽队列并监听标签页关闭自动释放，同浏览器 Profile 下多窗口并发出图也不会互相顶掉或串图。
 - **1.0.0**：正式发布 1.0 稳定版。HUD 面板新增「清空日志」按钮（清空面板日志、未上报缓冲与 `sessionStorage` 缓存并重新记录，递增 `logEpoch` 防止在途失败回填）；将 `download_capture.test.js` 纳入 `pytest` 统一回归测试；整合多站点适配（Gemini 默认 / ChatGPT 可选）、实时任务进度条、官方满血原图三路捕获（兼容 `blob:null` 沙箱下载与落盘自动清理）及 SPA 新对话稳定切换，完成真实业务工作流（`Banner更新`）端到端实测验收。
 - **0.4.2**：修复 Gemini 切新对话时误点 `<gem-nav-list-item>` 外层容器导致整页刷新并丢失浏览器 `userActivation` 激活态的问题（优先命中内部 `<a>`/`<button>` 并增加首页入口 SPA 兜底），避免第 2 张起官方 `blob:null` 沙箱下载被 Chrome 静默拦截。

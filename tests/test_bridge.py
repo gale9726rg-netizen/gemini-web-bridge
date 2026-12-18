@@ -606,3 +606,16 @@ def test_multi_worker_concurrent_dispatch_and_isolated_pause(client):
 
     c.post("/api/runner/pause", json={"paused": False, "provider": "gemini", "worker_id": "u0_aaa111"})
     assert c.get("/api/status", params={"provider": "gemini"}).json()["workers"]["u0_aaa111"]["paused"] is False
+
+
+def test_image_size_reports_alpha_for_transparent_png():
+    """Nano Banana 3 透明背景：日志里要能看出下载到的 PNG 是否真的带透明通道。"""
+    import struct
+    import zlib
+    from gemini_bridge import server
+
+    def png(color_type):
+        ihdr = struct.pack(">IIBBBBB", 1024, 1024, 8, color_type, 0, 0, 0)
+        return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + ihdr + struct.pack(">I", zlib.crc32(b"IHDR" + ihdr))
+    assert server.image_size(png(6)) == "1024×1024，含透明通道"
+    assert server.image_size(png(2)) == "1024×1024"

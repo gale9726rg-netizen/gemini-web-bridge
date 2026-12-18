@@ -286,8 +286,28 @@ def sniff_ext(data: bytes) -> str:
     return detect_ext(data) or "png"
 
 
+def has_alpha(data: bytes) -> bool:
+    """是否带透明通道：PNG 色彩类型 4/6 或含 tRNS；WebP VP8X 的 alpha 标志或 VP8L 的 alpha 位。"""
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n":
+            return data[25] in (4, 6) or b"tRNS" in data[:4096]
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            if data[12:16] == b"VP8X":
+                return bool(data[20] & 0x10)
+            if data[12:16] == b"VP8L":
+                return bool((int.from_bytes(data[21:25], "little") >> 28) & 1)
+    except IndexError:
+        pass
+    return False
+
+
 def image_size(data: bytes) -> str:
-    """只读文件头取宽高（png/jpg/webp），用于日志核对是否拿到了完整尺寸。"""
+    """宽高（Nano Banana 3 透明背景时附「含透明通道」），用于日志核对是否拿到完整尺寸、是否真透明。"""
+    size = _image_dims(data)
+    return f"{size}，含透明通道" if has_alpha(data) else size
+
+
+def _image_dims(data: bytes) -> str:
     try:
         if data[:8] == b"\x89PNG\r\n\x1a\n":
             w, h = struct.unpack(">II", data[16:24])
