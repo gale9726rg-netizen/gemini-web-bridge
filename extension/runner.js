@@ -427,9 +427,9 @@
     if (!ed) throw Object.assign(new Error(`没找到 ${P.title} 输入框`), { code: "editor" });
     await P.prepareBeforeSend(job, signal, ctx);
     const text = norm(job.prompt_single_line || job.prompt);
-    const actual = P.writePrompt(ed, text, ctx);
+    const actual = await P.writePrompt(ed, text, ctx, signal);
     const ratio = actual.length / Math.max(1, text.length);
-    if (ratio < 0.8 || !actual.startsWith(text.slice(0, 24))) {
+    if (ratio < 0.8 || ratio > 1.2 || !actual.startsWith(text.slice(0, 24))) {
       throw Object.assign(new Error(`提示词写入校验失败（${actual.length}/${text.length}）`), { code: "editor" });
     }
     log(`提示词已写入（${actual.length}/${text.length} 字）`);
@@ -634,7 +634,7 @@
       if (!viaMenu) btn = findBtn() || btn;
       realClick(btn);
       waiting = true;
-      const res = await bg({ action: "WAIT_DOWNLOAD_RESULT", token: slot.token, timeoutMs: 40000 });
+      const res = await bg({ action: "WAIT_DOWNLOAD_RESULT", token: slot.token, timeoutMs: 12000 });
       if (!res || !res.success) throw new Error(`${(res && res.error) || "没有捕获到下载"}${res && res.host ? `（${res.host}）` : ""}`);
       if (res.local_path) {
         log(`官方下载已落到本机（来源 ${res.host}${res.fetchError ? `，${res.fetchError}` : ""}），交给本地服务读取`);
@@ -651,7 +651,7 @@
   async function grab(img, signal) {
     const src = img.currentSrc || img.src;
     if (src.startsWith("data:")) return { data_url: src };
-    const attempts = P.grabAttempts(img, src, ctx);
+    const attempts = P.grabAttempts(img, src, ctx, currentJob);
     for (const [name, fn] of attempts) {
       checkAborted(signal);
       try {
@@ -734,7 +734,7 @@
   const ctx = {
     S, get cfg() { return cfg; },
     norm, visible, enabled, outsideChat, q, qAll, byText, waitFor, realClick,
-    editor, inputArea, responses, candidateImages,
+    editor, inputArea, responses, candidateImages, previewCount,
     log, sleep, flushLogs, setPending, checkAborted, describe, probe,
     blobToDataUrl, fetchViaBg, grabViaDownloadButton, ownBox, hover
   };
@@ -880,6 +880,7 @@
 
   async function reportFail(job, err) {
     clearPending();
+    try { sessionStorage.setItem("gwb_dirty", "1"); } catch (_) {}
     const code = err.code || "error";
     log(`✘ ${code}：${err.message}`);
     try {

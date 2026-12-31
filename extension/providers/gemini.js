@@ -15,8 +15,17 @@ window.GWB_PROVIDER = {
     return `${location.origin}${m ? m[1] : ""}/app`;
   },
 
+  hasDirtyComposer(ctx) {
+    const previews = typeof ctx.previewCount === "function" ? ctx.previewCount() : 0;
+    const ed = ctx.editor && ctx.editor();
+    const txt = ed ? ctx.norm(ed.value ?? ed.innerText) : "";
+    let dirtyFlag = false;
+    try { dirtyFlag = sessionStorage.getItem("gwb_dirty") === "1"; } catch (_) {}
+    return previews > 0 || txt.length > 0 || dirtyFlag;
+  },
+
   isBlankChat(ctx) {
-    return !ctx.responses().length && !/\/app\/[0-9a-z_-]{6,}/i.test(location.pathname);
+    return !ctx.responses().length && !/\/app\/[0-9a-z_-]{6,}/i.test(location.pathname) && !this.hasDirtyComposer(ctx);
   },
 
   tempButton(ctx) {
@@ -27,11 +36,21 @@ window.GWB_PROVIDER = {
     const btn = this.tempButton(ctx);
     const holder = btn && btn.closest("[data-test-id*='temp-chat']");
     const els = [btn, holder].filter(Boolean);
-    const on = els.some((el) =>
+    const btnLabel = btn ? `${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("mattooltip") || ""}`.trim() : "";
+    const explicitOn = els.some((el) =>
       el.getAttribute("aria-pressed") === "true" || el.getAttribute("aria-checked") === "true" ||
       /(^|\s)(active|selected|checked|is-on|toggled)(\s|$)/i.test(typeof el.className === "string" ? el.className : "") ||
       /关闭临时|退出临时|结束临时|turn off temporary|exit temporary|leave temporary/i.test(`${el.getAttribute("aria-label") || ""} ${el.getAttribute("mattooltip") || ""}`));
-    const active = on || /temp/i.test(location.search + location.hash) || ctx.S.tempActiveText.test(document.body.innerText.slice(0, 20000));
+    const explicitOff = !explicitOn && !!btn && (
+      els.some((el) => el.getAttribute("aria-pressed") === "false" || el.getAttribute("aria-checked") === "false") ||
+      /^(开启|启动|打开)临时|^(turn on|start|enable) temporary/i.test(btnLabel)
+    );
+    let bannerMatch = false;
+    if (!explicitOn && !explicitOff) {
+      const mainScope = document.querySelector("[data-test-id='chat-container'], chat-window, main") || document.body;
+      bannerMatch = ctx.S.tempActiveText.test((mainScope.innerText || "").slice(0, 12000));
+    }
+    const active = explicitOn || (!explicitOff && (/temp/i.test(location.search + location.hash) || bannerMatch));
     return { active, detail: `按钮 ${btn ? ctx.describe(btn) : "无"}${holder && holder !== btn ? ` 容器 ${ctx.describe(holder)}` : ""}，地址 ${location.pathname}${location.search}` };
   },
 
@@ -60,39 +79,42 @@ window.GWB_PROVIDER = {
     }
   },
 
+  async clearDirtyComposer(ctx, signal) {
+    try { sessionStorage.removeItem("gwb_dirty"); } catch (_) {}
+    const area = ctx.inputArea ? ctx.inputArea() : document;
+    const removeBtns = [...area.querySelectorAll("button[aria-label^='移除'], button[aria-label^='Remove'], [data-test-id='attachment-tile'] button[aria-label*='移除'], [data-test-id='attachment-tile'] button[aria-label*='Remove']")].filter(ctx.visible);
+    for (const b of removeBtns) {
+      ctx.realClick(b);
+      await ctx.sleep(120, signal);
+    }
+    const ed = ctx.editor && ctx.editor();
+    if (ed && ctx.norm(ed.value ?? ed.innerText).length > 0) {
+      await this.clearEditorContent(ed, ctx, signal);
+    }
+  },
+
   async openFreshChat(job, tries, signal, ctx) {
     await this.closeOverlays(ctx, signal);
     if (!this.isBlankChat(ctx)) {
-      const rawBtn = ctx.q(ctx.S.newChat, document, ctx.outsideChat) || ctx.byText(ctx.S.newChatText, document, ctx.outsideChat);
+      const notWordmark = (el) => ctx.outsideChat(el) && !el.closest("[data-test-id='side-nav-sparkle-button']");
+      const rawBtn = ctx.q(ctx.S.newChat, document, notWordmark) || ctx.byText(ctx.S.newChatText, document, notWordmark);
       const btn = (rawBtn && rawBtn.matches("a, button, [role='button']"))
         ? rawBtn
         : (rawBtn && rawBtn.querySelector("a, button, [role='button'], [tabindex='0']")) || rawBtn;
       if (btn) {
+        try { sessionStorage.removeItem("gwb_dirty"); } catch (_) {}
         ctx.log(`点击「发起新对话」${ctx.describe(btn)}`);
         await ctx.flushLogs();
         ctx.realClick(btn);
-        await ctx.waitFor(() => this.isBlankChat(ctx), 6000, 300, signal);
+        await ctx.waitFor(() => !ctx.responses().length && !/\/app\/[0-9a-z_-]{6,}/i.test(location.pathname), 2200, 200, signal);
+      }
+      if (!ctx.responses().length && !/\/app\/[0-9a-z_-]{6,}/i.test(location.pathname) && this.hasDirtyComposer(ctx)) {
+        await this.clearDirtyComposer(ctx, signal);
       }
       if (!this.isBlankChat(ctx)) {
-        const homeBtn = ctx.q(
-          [
-            "[data-test-id='side-nav-sparkle-button'] a",
-            "[data-test-id='side-nav-sparkle-button'] button",
-            "[data-test-id='side-nav-sparkle-button']",
-          ],
-          document,
-          ctx.outsideChat
-        );
-        if (homeBtn && homeBtn !== btn) {
-          ctx.log(`尝试通过首页入口切新对话 ${ctx.describe(homeBtn)}`);
-          await ctx.flushLogs();
-          ctx.realClick(homeBtn);
-          await ctx.waitFor(() => this.isBlankChat(ctx), 4000, 300, signal);
-        }
-      }
-      if (!this.isBlankChat(ctx)) {
-        if (tries < 3) return this.reloadToHome(job, tries + 1, btn ? "点了新对话但页面没变空白" : "没找到「发起新对话」按钮", signal, ctx);
-        ctx.log("⚠ 打不开新对话，继续在当前对话中执行");
+        if (tries < 3) return this.reloadToHome(job, tries + 1, btn ? "新对话未清空残留状态" : "边栏收起或未找到「发起新对话」按钮", signal, ctx);
+        ctx.log("⚠ 打不开新对话，尝试就地清空输入区后继续");
+        await this.clearDirtyComposer(ctx, signal);
       }
     }
     if (!job.temporary_chat) return;
@@ -116,21 +138,76 @@ window.GWB_PROVIDER = {
 
   async prepareBeforeSend() {},
 
-  writePrompt(ed, text, ctx) {
+  selectAllInEditor(ed) {
+    ed.focus();
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(ed);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch (_) {}
+  },
+
+  async clearEditorContent(ed, ctx, signal) {
+    if (ed instanceof HTMLTextAreaElement) {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(ed, "");
+      ed.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward", data: null }));
+      return;
+    }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (!ctx.norm(ed.innerText).length) return;
+      this.selectAllInEditor(ed);
+      document.execCommand("selectAll", false, null);
+      document.execCommand("delete", false, null);
+      ed.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "deleteContentBackward" }));
+      ed.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", code: "Backspace", keyCode: 8, which: 8, bubbles: true }));
+      await ctx.sleep(70, signal);
+    }
+  },
+
+  async writePrompt(ed, text, ctx, signal) {
     ed.focus();
     if (ed instanceof HTMLTextAreaElement) {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(ed, text);
       ed.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
-    } else {
-      document.execCommand("selectAll", false, null);
-      document.execCommand("delete", false, null);
-      const ok = document.execCommand("insertText", false, text);
-      if (!ok || ctx.norm(ed.innerText).length < text.length * 0.8) {
-        const p = document.createElement("p");
-        p.textContent = text;
-        ed.replaceChildren(p);
-        ed.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      return ctx.norm(ed.value);
+    }
+    const isLexical = ed.getAttribute("data-lexical-editor") === "true" || !!ed.querySelector("[data-lexical-text]");
+    if (ctx.norm(ed.innerText).length > 0) {
+      await this.clearEditorContent(ed, ctx, signal);
+    }
+    const matchesLen = () => {
+      const n = ctx.norm(ed.innerText).length;
+      return n >= text.length * 0.85 && n <= text.length * 1.18;
+    };
+    if (isLexical) {
+      // Lexical 编辑器通过 ClipboardEvent('paste') 单事务异步刷新 DOM，禁止直接 replaceChildren 破坏其虚拟树
+      this.selectAllInEditor(ed);
+      const dt = new DataTransfer();
+      dt.setData("text/plain", text);
+      ed.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+      if (await ctx.waitFor(matchesLen, 1200, 40, signal)) {
+        return ctx.norm(ed.innerText);
       }
+      await this.clearEditorContent(ed, ctx, signal);
+      this.selectAllInEditor(ed);
+      document.execCommand("insertText", false, text);
+      await ctx.waitFor(matchesLen, 1200, 40, signal);
+      return ctx.norm(ed.innerText);
+    }
+    this.selectAllInEditor(ed);
+    document.execCommand("selectAll", false, null);
+    document.execCommand("delete", false, null);
+    const ok = document.execCommand("insertText", false, text);
+    if (!ok || !(await ctx.waitFor(matchesLen, 600, 40, signal))) {
+      const p = document.createElement("p");
+      p.textContent = text;
+      ed.replaceChildren(p);
+      ed.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text }));
+      await ctx.sleep(50, signal);
     }
     return ctx.norm(ed.value ?? ed.innerText);
   },
@@ -158,17 +235,23 @@ window.GWB_PROVIDER = {
     return /googleusercontent\.com/.test(src) ? src.replace(/=[swh]\d+[^/?#]*$/, "=s0") : src;
   },
 
-  grabAttempts(img, src, ctx) {
-    // 一律先走这张图自己的「下载完整尺寸」：Nano Banana 3 的透明背景只有下载文件才是带透明通道的 PNG，预览会垫底色
-    const attempts = [["官方下载按钮", (signal) => ctx.grabViaDownloadButton(img, signal)]];
+  grabAttempts(img, src, ctx, job) {
+    const grabMode = (job && job.metadata && job.metadata.grab_mode) || "";
+    const dlAttempt = ["官方下载按钮", (signal) => ctx.grabViaDownloadButton(img, signal)];
+    const pageAttempts = [];
     if (src.startsWith("blob:")) {
-      attempts.push(["页面 blob（预览尺寸）", async () => ({ dataUrl: await ctx.blobToDataUrl(src) })]);
+      pageAttempts.push(["页面 blob（预览尺寸）", async () => ({ dataUrl: await ctx.blobToDataUrl(src) })]);
     } else {
       const big = this.upgradeUrl(src);
-      if (big !== src) attempts.push(["原尺寸 =s0", () => ctx.fetchViaBg(big)]);
-      attempts.push(["页面显示图", () => ctx.fetchViaBg(src)]);
+      if (big !== src) pageAttempts.push(["原尺寸 =s0", () => ctx.fetchViaBg(big)]);
+      pageAttempts.push(["页面显示图", () => ctx.fetchViaBg(src)]);
     }
-    return attempts;
+    // 非透明白底工作流可指定 metadata.grab_mode="blob_first" 直接 0.1s 取 1248×832 原生预览，彻底避开后台窗口下载拦截与串图
+    if (grabMode === "blob_first") {
+      return [...pageAttempts, dlAttempt];
+    }
+    // 默认先走这张图自己的「下载完整尺寸」：Nano Banana 3 的透明背景只有下载文件才是带透明通道的 PNG
+    return [dlAttempt, ...pageAttempts];
   },
 
   diagnoseExtras(r, add, ctx) {

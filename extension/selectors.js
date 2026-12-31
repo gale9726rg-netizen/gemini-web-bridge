@@ -3,10 +3,14 @@
 // 每一项是候选列表，按顺序尝试；文本匹配同时兼容中英文界面。
 window.GWB_SELECTORS = {
   editor: [
+    "[data-test-id='prompt-input'][contenteditable='true']",
     "rich-textarea div[contenteditable='true']",
+    "div[data-lexical-editor='true'][contenteditable='true']",
     "div[role='textbox'][contenteditable='true']",
     "div[aria-label*='为 Gemini 输入提示']",
+    "div[aria-label*='问问 Gemini']",
     "div[aria-label*='Enter a prompt']",
+    "div[aria-label*='Ask Gemini']",
     "div[contenteditable='true']",
     "textarea"
   ],
@@ -29,16 +33,18 @@ window.GWB_SELECTORS = {
     "button.stop"
   ],
   newChat: [
+    "a[data-test-id='new-chat-button']",
+    "button[data-test-id='new-chat-button']",
     "[data-test-id='new-chat-button'] a",
     "[data-test-id='new-chat-button'] button",
     "[data-test-id='new-chat-button'] [role='button']",
     "[data-test-id='new-chat-button'] [tabindex='0']",
-    "a[aria-label*='New chat']",
-    "a[aria-label*='发起新对话']",
-    "a[aria-label*='新对话']",
-    "button[aria-label*='New chat']",
-    "button[aria-label*='发起新对话']",
-    "button[aria-label*='新对话']",
+    "a[aria-label*='New chat']:not([data-test-id='side-nav-sparkle-button'])",
+    "a[aria-label*='发起新对话']:not([data-test-id='side-nav-sparkle-button'])",
+    "a[aria-label*='新对话']:not([data-test-id='side-nav-sparkle-button'])",
+    "button[aria-label*='New chat']:not([data-test-id='side-nav-sparkle-button'])",
+    "button[aria-label*='发起新对话']:not([data-test-id='side-nav-sparkle-button'])",
+    "button[aria-label*='新对话']:not([data-test-id='side-nav-sparkle-button'])",
     "[data-test-id='new-chat-button']"
   ],
   newChatText: /^(new chat|发起新对话|新对话|新聊天)$/i,
@@ -74,6 +80,7 @@ window.GWB_SELECTORS = {
     "button[aria-label*='打开文件上传菜单']"
   ],
   filePreview: [
+    "[data-test-id='attachment-tile']",
     "uploader-file-preview",
     "[data-test-id*='file-preview']",
     ".file-preview",
@@ -113,6 +120,7 @@ window.GWB_SELECTORS = {
   overlayCloseButton: ["button[aria-label*='Close']", "button[aria-label*='关闭']", "button[aria-label*='Back']", "button[aria-label*='返回']"],
   // Gemini 自带的「下载完整尺寸图片」按钮，=s0 取原图失败时的兜底
   downloadButton: [
+    "button[data-test-id='download-generated-image-button']",
     "[data-test-id='download-generated-image-button'] button",
     "download-generated-image-button button",
     "button[aria-label*='Download full size']",

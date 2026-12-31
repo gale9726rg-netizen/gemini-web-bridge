@@ -1034,6 +1034,7 @@ def _task_payload(job: Job, inline_refs: bool = True) -> Optional[dict]:
         "edits": cont["edits"] if cont else list(job.edits),
         "step_offset": cont["step_offset"] if cont else 0,
         "references": references,
+        "metadata": dict(job.metadata or {}),
         "label": job.output_name or job.id,
         **_status(job.provider),
     }
